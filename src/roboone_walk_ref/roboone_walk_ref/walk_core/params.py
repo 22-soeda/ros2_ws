@@ -103,9 +103,15 @@ class GaitParams:
     loop_hz: float = 200.0           # [Hz]  周期
 
     # --- 閾値 (実装で追加。文書に明示値がないもの) --------------------------
-    step_start_eps: float = 0.003    # [m]   歩幅の指令がこれ以上で歩き始める
-    step_stop_eps: float = 0.006     # [m]   歩の境界でこれ未満なら停止シーケンスへ
-    settle_eps: float = 0.002        # [m]   |ξ - x_C| がこれ未満で静止とみなす
+    # **step_start_eps >= step_stop_eps にすること。** 逆だと、指令が step_rate で
+    # 立ち上がる途中で歩き出した直後に「歩幅が step_stop_eps 未満」と判定され、
+    # 押し出しの打ち切りで START と IDLE を往復する (2026-12-02 までは 0.003 / 0.006)
+    step_start_eps: float = 0.006    # [m]   歩幅の指令がこれ以上で歩き始める
+    step_stop_eps: float = 0.003     # [m]   歩の境界でこれ未満なら停止シーケンスへ
+    # 待機に入ると重心を両足の中点へ置き直すので、ここで残った距離を 1 周期で跳ぶ。
+    # 0.002 では止まった直後に 2 mm 跳び、MuJoCo の機体が 35 ms 浮いた (2026-12-02)。
+    # 小さくすると止まりきるまでが少し延びる (前進で 0.4 s ほど)
+    settle_eps: float = 0.0002       # [m]   |ξ - x_C| がこれ未満で静止とみなす
     stop_outside_eps: float = 0.005  # [m]   ξ が支持多角形からこれ以上外れたらもう 1 歩
 
     @property

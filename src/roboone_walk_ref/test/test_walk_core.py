@@ -16,7 +16,7 @@ import math
 
 import pytest
 
-from roboone_walk_ref.walk_core import (GaitParams, IDLE, LEFT, STEP, WalkEngine)
+from roboone_walk_ref.walk_core import (GaitParams, IDLE, LEFT, START, STEP, WalkEngine)
 
 DT = 0.005
 
@@ -116,6 +116,35 @@ def test_start_walk_stop_converges(sx, sy):
     for oo in outs:
         assert all(math.isfinite(v) for v in (*oo.xi, *oo.com, *oo.zmp))
         assert abs(oo.xi[0]) < 2.0 and abs(oo.xi[1]) < 2.0
+
+
+@pytest.mark.parametrize('ds', [0.0, 0.08])
+@pytest.mark.parametrize('sx,sy', [(0.06, 0.0), (0.0, 0.036), (0.048, 0.03)])
+def test_no_com_jump_into_idle(ds, sx, sy):
+    """止まって待機 (IDLE) に入るとき、重心 (= 骨盤の狙い) が 1 周期で飛ばないこと。
+
+    待機は重心を両足の中点に置き直すので、静止の判定 settle_eps が粗いと残りを一度に
+    跳ぶ。2 mm のときは MuJoCo の機体が 35 ms 浮いた (2026-12-02)。
+    """
+    e, outs = run(stop_after(3.0, sx, sy), 9.0, WalkEngine(GaitParams(ds_time=ds)))
+    assert outs[-1].state == IDLE
+    for a, b, c in zip(outs, outs[1:], outs[2:]):
+        for ax in (0, 1):
+            assert abs(c.com[ax] - 2 * b.com[ax] + a.com[ax]) < 0.3e-3
+
+
+@pytest.mark.parametrize('ds', [0.0, 0.08])
+@pytest.mark.parametrize('sx,sy', [(0.06, 0.0), (0.0, 0.036), (0.0, -0.036)])
+def test_single_start_per_command(ds, sx, sy):
+    """指令の立ち上がりで、歩き出し (START) と待機 (IDLE) を行き来しないこと。
+
+    指令は step_rate で少しずつ立ち上がるので、START に入った直後の歩幅は
+    step_start_eps をわずかに超えただけ。step_stop_eps のほうが大きいと、押し出しの
+    打ち切りで STOP に落ちて往復する (2026-12-02 までの 0.003 / 0.006 で 3〜4 回)。
+    """
+    e, outs = run(stop_after(3.0, sx, sy), 9.0, WalkEngine(GaitParams(ds_time=ds)))
+    states = [o.state for o in outs]
+    assert sum(1 for a, b in zip(states, states[1:]) if a == IDLE and b == START) == 1
 
 
 @pytest.mark.parametrize('sx,sy,ex,ey', [
@@ -388,10 +417,16 @@ def test_push_relative_state_returns_to_nominal():
     支持足に対する計画の状態が名目のまま (実機側の 1 周期遅れの残りは次の着地点が吸収する)。
     """
     p = GaitParams(t_step=0.35, ds_time=0.05)
+    # 押すのは単脚支持の終わりぎわ (位相 0.95)。それより前の押しは着地点で吸収しきって
+    # 次の歩の状態に出ないので、この試験では見えない。押す時刻は押さない走りから拾う
+    # (以前は t = 2.0 固定で、歩き出しのしきい値を変えた 2026-12-02 に両足支持へずれた)
+    _, plain, _ = _run_push(1.0, (0.0, 0.0), p)
+    t_push = next(o.t for o in plain
+                  if o.t >= 1.9 and o.state == STEP and o.support != 0 and o.phase >= 0.95)
 
     def starts(push):
         # 各歩の単脚支持に入った周期の、支持足から見た ξ
-        _, outs, _ = _run_push(1.0, push, p)
+        _, outs, _ = _run_push(1.0, push, p, t_push=t_push)
         rel, seen = [], None
         for o in outs:
             if o.state == STEP and o.support != 0 and o.step_idx != seen:

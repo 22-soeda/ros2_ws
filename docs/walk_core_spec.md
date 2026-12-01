@@ -66,7 +66,7 @@ reset()                                                   # 立位・原点へ (
 | **a_max** → **step_rate** | **(0.15, 0.05) m/s²** (当時) | 実装ノートの (0.3, 0.2) から変更。理由は §6。2026-09-26 から歩幅の変化の速さ [m/s] (= a·T) |
 | step_clamp_x / out / in | 0.04 / 0.045 / 0.015 m | |
 | start_pushoff_max / k_dcm | 0.15 s / 1.0 | |
-| v_start_eps / v_stop_eps (→ step_start_eps / step_stop_eps) / settle_eps / stop_outside_eps | 0.005 m/s / 0.010 m/s (当時) / 0.002 m / 0.005 m | 実装で追加した閾値。2026-09-26 から歩幅 [m] |
+| v_start_eps / v_stop_eps (→ step_start_eps / step_stop_eps) / settle_eps / stop_outside_eps | 0.005 m/s / 0.010 m/s (当時) / 0.002 m / 0.005 m | 実装で追加した閾値。2026-09-26 から歩幅 [m]。2026-12-02 に start と stop の大小を入れ替え (start ≥ stop。逆だと歩き出しで START と IDLE を往復する)、settle_eps を 0.0002 m に (待機に入るとき重心がこの距離を 1 周期で跳ぶ) |
 
 ## 4. アルゴリズム (毎周期)
 

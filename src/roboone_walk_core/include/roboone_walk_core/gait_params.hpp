@@ -80,9 +80,11 @@ struct GaitParams
   double loop_hz = 200.0;          // [Hz]  周期
 
   // --- 閾値 (実装で追加。文書に明示値がないもの) ------------------------
-  double step_start_eps = 0.003;   // [m]   歩幅の指令がこれ以上で歩き始める
-  double step_stop_eps = 0.006;    // [m]   歩の境界でこれ未満なら停止シーケンスへ
-  double settle_eps = 0.002;       // [m]   |ξ - x_C| がこれ未満で静止とみなす
+  // step_start_eps >= step_stop_eps にすること。理由と settle_eps の値の理由は
+  // roboone_walk_ref/walk_core/params.py (2026-12-02 までは 0.003 / 0.006 / 0.002)
+  double step_start_eps = 0.006;   // [m]   歩幅の指令がこれ以上で歩き始める
+  double step_stop_eps = 0.003;    // [m]   歩の境界でこれ未満なら停止シーケンスへ
+  double settle_eps = 0.0002;      // [m]   |ξ - x_C| がこれ未満で静止とみなす
   double stop_outside_eps = 0.005; // [m]   ξ が支持多角形からこれ以上外れたらもう 1 歩
 
   double omega() const { return std::sqrt(gravity / z_c); }

@@ -26,7 +26,7 @@ function walkDefaultParams() {
     step_max: [0.06, 0.024], step_rate: [0.036, 0.018],
     step_clamp_x: 0.04, step_clamp_out: 0.045, step_clamp_in: 0.020,
     start_pushoff_max: 0.15, k_dcm: 1.0, cmd_timeout: 0.5, loop_hz: 200.0,
-    step_start_eps: 0.003, step_stop_eps: 0.006, settle_eps: 0.002,
+    step_start_eps: 0.006, step_stop_eps: 0.003, settle_eps: 0.0002,
     stop_outside_eps: 0.005,
   };
 }

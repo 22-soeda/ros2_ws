@@ -2342,7 +2342,7 @@ int main(int argc, char ** argv)
           if (i < 60) {continue;}         // 差分と LPF が立ち上がるまで
           const rm::rwc::WalkOutputs & oj = plan12[j].o;
           // 比べるのは歩いている間だけ。止まって IDLE に入る周期は計画の重心が中点へ
-          // settle_eps (2mm) まで跳ぶので、関節の差分がそれを速さとして拾う (補正は STEP
+          // settle_eps (0.2mm) まで跳ぶので、関節の差分がそれを速さとして拾う (補正は STEP
           // でしか出さないので実害は無い)
           if (oj.state != rm::rwc::State::STEP) {continue;}
           const double dx = std::hypot(out.xi[0] - oj.xi[0], out.xi[1] - oj.xi[1]);
