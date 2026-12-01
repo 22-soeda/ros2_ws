@@ -1,0 +1,15 @@
+# 純フィードフォワードで歩かせる差分。motion_node.yaml の上に重ねる (後のファイルが勝つ)。
+#
+#   ros2 launch roboone_bringup roboone.launch.py \
+#       motion_overrides:=~/ros2_ws/src/roboone_motion/config/overrides/pure_ff.yaml
+#
+# MuJoCo のシミュレーション (roboone_auto_mujoco / atomo) と同じ条件で歩かせて、
+# シミュレーションどおりに動くかを見るためのもの (2026-12-02)。歩行計画を変えたので、
+# 今までの計画に合わせて詰めた安定化と荷重の前送りを、いったん外して比べる。
+# DCM の踏み出し補正 (dcm.gain_x / gain_y) は motion_node.yaml の既定が 0 なので書かない。
+/**:
+  ros__parameters:
+    stab:
+      enable: false         # IMU の安定化を切る
+    load_ff:
+      sink: 0.0             # 荷重の前送りを切る (0 = 補正なし)

@@ -180,6 +180,12 @@ ros2 launch roboone_bringup roboone.launch.py
 # 機体を動かさずに操縦系だけ確かめる（バスは開いて読むが、トルクも位置指令も送らない）
 ros2 launch roboone_bringup roboone.launch.py allow_torque:=false
 
+# 純フィードフォワードで歩かせる（IMU の安定化と荷重の前送りを切る。MuJoCo のシミュレーションと
+# 同じ条件）。motion_overrides:= は motion_node.yaml の上に差分 YAML を重ねる（後のファイルが勝つ）
+ros2 launch roboone_bringup roboone.launch.py \
+  motion_overrides:=~/ros2_ws/src/roboone_motion/config/overrides/pure_ff.yaml
+# 効いたかは起動ログの「安定化: 無効」と /motion/stab で見る
+
 # ★記録は既定で ON（~/roboone_logs/rosbag2_<日時>/ に溜まる）。切りたいときだけ
 ros2 launch roboone_bringup roboone.launch.py record:=false
 

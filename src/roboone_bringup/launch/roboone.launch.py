@@ -33,6 +33,9 @@
     joy_backend:=game_controller|joy    teleop へそのまま渡す
     teleop_config:=<path>               teleop の割り当て YAML
     motion_config:=<path>               motion のパラメータ YAML
+    motion_overrides:=<path>            motion の差分 YAML。motion_config の上に重ねる (省略可)。
+                                        例: roboone_motion/config/overrides/pure_ff.yaml
+                                        (IMU の安定化と荷重の前送りを切った純フィードフォワード)
     teleop_overrides:=<path>            teleop の差分 YAML。config の上に重ねる (省略可)
 
 起動順と落ち方の設計:
@@ -132,6 +135,8 @@ def generate_launch_description():
                 get_package_share_directory('roboone_motion'),
                 'config', 'motion_node.yaml'),
             description='motion ノードのパラメータ YAML'),
+        DeclareLaunchArgument('motion_overrides', default_value='',
+                              description='motion の差分 YAML。motion_config の上に重ねる (省略可)'),
         DeclareLaunchArgument(
             'teleop_config',
             default_value=os.path.join(teleop_share, 'config', 'ps5_dualsense.yaml'),
@@ -177,6 +182,7 @@ def generate_launch_description():
                 # ★必ず明示的に渡す。渡さないと、上の teleop の include が置いていった
                 #   launch 設定を拾ってしまう（launch の設定値は兄弟へ漏れる）。
                 'motion_config': LaunchConfiguration('motion_config'),
+                'motion_overrides': LaunchConfiguration('motion_overrides'),
             }.items()),
 
         # --- 4) カメラ（要るときだけ）----------------------------------------

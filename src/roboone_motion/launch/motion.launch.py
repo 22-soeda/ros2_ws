@@ -4,6 +4,9 @@
     ros2 launch roboone_motion motion.launch.py
     ros2 launch roboone_motion motion.launch.py dry_run:=true   # バスを開かない
     ros2 launch roboone_motion motion.launch.py walk_mode:=static   # 静歩行で起動する
+    ros2 launch roboone_motion motion.launch.py \
+        motion_overrides:=~/ros2_ws/src/roboone_motion/config/overrides/pure_ff.yaml
+                                        # 差分 YAML を motion_config の上に重ねる
 
 機体一式は roboone_bringup/launch/roboone.launch.py から呼ぶ。こちらは
 motion だけを個別に触りたいとき用。
@@ -26,9 +29,24 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+
+
+def _motion_node(context, *args, **kwargs):
+    """motion_config の上に motion_overrides を重ねる (後のファイルが勝つ)。"""
+    params = [LaunchConfiguration('motion_config').perform(context)]
+    overrides = LaunchConfiguration('motion_overrides').perform(context).strip()
+    if overrides:
+        params.append(os.path.expanduser(overrides))
+    params += [
+        {'dry_run': LaunchConfiguration('dry_run')},
+        {'allow_torque': LaunchConfiguration('allow_torque')},
+        {'walk_mode': LaunchConfiguration('walk_mode')},
+    ]
+    return [Node(package='roboone_motion', executable='motion_node', name='motion',
+                 output='screen', parameters=params)]
 
 
 def generate_launch_description():
@@ -43,6 +61,10 @@ def generate_launch_description():
             'motion_config',
             default_value=os.path.join(share, 'config', 'motion_node.yaml'),
             description='motion ノードのパラメータ YAML'),
+        # 名前を "overrides" にしないこと (teleop の引数と兄弟で漏れる。上の注記と同じ理由)
+        DeclareLaunchArgument(
+            'motion_overrides', default_value='',
+            description='motion の差分 YAML。motion_config の上に重ねる (省略可)'),
         DeclareLaunchArgument(
             'dry_run', default_value='false',
             description='true でシリアルバスを開かない（config と IK の通し確認用）'),
@@ -56,13 +78,6 @@ def generate_launch_description():
             description='歩行の計画器。dynamic = 動歩行 (gait.yaml) / static = 静歩行 '
                         '(static_gait.yaml)'),
 
-        Node(
-            package='roboone_motion', executable='motion_node', name='motion',
-            output='screen',
-            parameters=[
-                LaunchConfiguration('motion_config'),
-                {'dry_run': LaunchConfiguration('dry_run')},
-                {'allow_torque': LaunchConfiguration('allow_torque')},
-                {'walk_mode': LaunchConfiguration('walk_mode')},
-            ]),
+        # 引数の確定後に組む (motion_overrides の有無で parameters が変わる)
+        OpaqueFunction(function=_motion_node),
     ])
