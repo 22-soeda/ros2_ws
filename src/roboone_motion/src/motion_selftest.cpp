@@ -713,7 +713,10 @@ int main(int argc, char ** argv)
       // 1 歩が Td + Ts に伸びるので、秒で固定すると停止シーケンスが終わらない
       const double t_one = gait.ds_time + gait.t_step;
       const int n_walk = static_cast<int>(std::lround(3.34 * t_one / dt));   // T=0.60 で 2.0s
-      const int n_stop = static_cast<int>(std::lround(5.0 * t_one / dt));    // T=0.60 で 3.0s
+      // 止めるのには歩数に比例しない時間 (歩幅を step_rate で 0 まで落とす・重心が
+      // settle_eps まで寄る・walk_idle_hold) も要る。9/26 の gait.yaml (1 歩 0.48s) では
+      // 5 歩 (2.4s) では足りず (2.8s、settle_eps 0.2mm にして 3.2s)、8 歩にした (2026-12-02)
+      const int n_stop = static_cast<int>(std::lround(8.0 * t_one / dt));    // T=0.60 で 4.8s
       // 3.3 歩ぶん歩かせる
       for (int i = 0; i < n_walk; ++i) {
         now += dt;
