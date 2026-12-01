@@ -27,6 +27,8 @@
       keepalive_shift: 0.05
       # 規則 10.2(l)。しゃがみを含む技のあとに要る歩数
       crouch_steps: 3
+      # 攻撃は正面から ±45 deg に収める [rad]（ユーザ確認 2026-09-26。条番号は未確認）
+      attack_half_angle: 0.7854
 
     # ---- 機体から決まる ------------------------------------------------
     robot:
@@ -40,7 +42,8 @@
       blind_range: 0.25
       # D435if の水平視野 87 deg の半角 [rad]
       fov_half: 0.7592
-      # gait.yaml の T_step と揃える。しゃがみ後の 3 歩を時間で数えるのに使う
+      # 1 歩の時間 [s]。gait.yaml の ds_time + t_step と揃える（今は 0.05 + 0.35）。
+      # しゃがみ後の 3 歩を時間で数えるのと、/cmd_walk の歩幅への換算に使う
       step_period: 0.40
       # !! 暫定値 !! 「はじめ」の時点の自陣コーナーの位置と向き [m, m, rad]。
       # 規則の赤青コーナーの運用を確認して置き直すこと
@@ -54,6 +57,15 @@
       # 空にしたいときはこの行ごと消す（YAML の [] は ros2 では型が付かず、
       # 「未設定」として届く。behavior_node._value がそれを空リストに畳む）
       crouch_techniques: []
+      # 腰 (ID7) を回して狙う (roboone_behavior/behavior/aim.py)。true の間 ENGAGE は
+      # techniques の代わりに、相手のいる側の腕を選んで "punch_r@12.5" の形で出す。
+      # motions.yaml の punch_r / punch_l に aim: が書いてあること
+      aim: true
+      punch_right: 'punch_r'
+      punch_left: 'punch_l'
+      # !! 未実測 !! 腰の軸から肩関節までの横のずれ [m]。拳の線はこれだけ横を通る。
+      # 0.10 は「正面 0.3 m の相手に腰 20 deg」(motions.yaml の既定の狙い) になる値
+      shoulder_offset: 0.10
 
     # ---- 実装から決まる ------------------------------------------------
     tune:
@@ -93,3 +105,15 @@
       search_omega: 0.6
       dwell: 0.5
       technique_timeout: 1.0
+
+      # 狙い (aim.py)。規則の ±45 deg から引く余裕 [rad] = 5 deg。狙う技は 40 deg の内側だけ
+      aim_margin: 0.0873
+      # 相手の方位がこれ [rad] = 5 deg より正面なら左右を交互に出す
+      aim_alternate_band: 0.0873
+      # 技の再生が終わってから観測を捨て続ける時間 [s]。カメラは胴に付いていて
+      # 腰と一緒に回るので、技の間の /opponent は捨てる（再生中は常に捨てる）
+      motion_blank_after: 0.2
+      # 捨て終えてから次の技まで相手を見る時間 [s]。fallen_time 以上にしておくと、
+      # 倒れた相手を続けて打つ前に RETREAT に切り替わる（規則 10.2(b)(i)）。
+      # 縮めると連打は速くなるが、倒れた相手をもう 1 発打ちうる
+      restrike_wait: 0.7

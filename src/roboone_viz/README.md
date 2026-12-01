@@ -12,7 +12,7 @@
 ```bash
 python3 src/roboone_viz/roboone_viz/gen_walk_viz.py --serve 8100
 # → 手元の PC から:  ssh -L 8100:localhost:8100 <pi>  →  http://localhost:8100/walk_viz.html
-# 任意の指令のシナリオを足す:  --vx 0.12 --vy -0.04
+# 任意の歩幅 [m/歩] のシナリオを足す:  --sx 0.03 --sy -0.01
 ```
 
 入っているもの:
@@ -30,8 +30,8 @@ python3 src/roboone_viz/roboone_viz/gen_walk_viz.py --serve 8100
   「足踏み」ボタン (M キー)。**可視化だけの試作で、実機の歩行エンジン
   (roboone_walk_core) にも仕様原本にも walkcore.js にも入っていない。**
   `record.py` の `MarchWalkEngine` と `template.html` の `MarchWalkEngineJS` が
-  walk_core を包み、足踏み中だけ歩き出し・歩き続けのしきい値 (v_start_eps /
-  v_stop_eps) を無効にして回す。速度指令は a_max で整形されたままなので、前進から
+  walk_core を包み、足踏み中だけ歩き出し・歩き続けのしきい値 (step_start_eps /
+  step_stop_eps) を無効にして回す。歩幅の指令は step_rate で整形されたままなので、前進から
   足踏みへはなめらかに移る（踏み出し量を一気に 0 にすると純 FF では発散する）
 - **静歩行**: タブ「静歩行 前進 / 左移動 / 斜め後ろ / 足踏み (試作)」と、操縦タブの
   「計画」ボタン (P キー)。計画は `roboone_walk_ref` の static_walk (仕様原本) で、

@@ -41,6 +41,31 @@ void fallbackPath(std::string & path, const std::string & def, const char * what
     " (別のノード向けの params ファイルが流れ込んでいないか確認すること)");
 }
 
+namespace
+{
+/// 2026-09-26 に速度指令から歩幅指令へ変えたとき消えたキー。古い yaml を読んだら、
+/// 黙って既定値で走らずにエラーで言う (値の単位が変わったので読み替えはしない)。
+bool legacyCmdKey(const std::string & k, const char * yaml_name, EventQueue & ev)
+{
+  static const char * const kOld[][2] = {
+    {"v_max", "step_max [m] (旧 v_max x t_step)"},
+    {"a_max", "step_rate [m/s] (旧 a_max x t_step)"},
+    {"v_start_eps", "step_start_eps [m] (旧 v_start_eps x t_step)"},
+    {"v_stop_eps", "step_stop_eps [m] (旧 v_stop_eps x t_step)"},
+    {"stride_time", "なし (歩幅そのものを step_max などに書く)"},
+  };
+  for (const auto & o : kOld) {
+    if (k == o[0]) {
+      ev.error(
+        std::string(yaml_name) + " の " + o[0] + " は 2026-09-26 に歩幅の指令へ変わって無くなった。"
+        "無視して既定値で走る。" + o[1] + " で書き直すこと");
+      return true;
+    }
+  }
+  return false;
+}
+}  // namespace
+
 void loadGait(const std::string & path, rwc::GaitParams & out, EventQueue & ev)
 {
   YAML::Node y;
@@ -73,23 +98,32 @@ void loadGait(const std::string & path, rwc::GaitParams & out, EventQueue & ev)
   pick("k_dcm", out.k_dcm);
   pick("cmd_timeout", out.cmd_timeout);
   pick("loop_hz", out.loop_hz);
-  for (const char * k : {"v_max", "a_max"}) {
+  pick("step_start_eps", out.step_start_eps);
+  pick("step_stop_eps", out.step_stop_eps);
+  for (const char * k : {"step_max", "step_rate"}) {
     known.emplace_back(k);
-    if (!y[k] || !y[k].IsSequence() || y[k].size() != 2) {continue;}
-    double * dst = (std::string(k) == "v_max") ? out.v_max : out.a_max;
+    if (!y[k]) {continue;}
+    if (!y[k].IsSequence() || y[k].size() != 2) {
+      ev.warn(fmt("gait.yaml の %s は 2 要素の列 [x, y] で書く (既定値のまま)", k));
+      continue;
+    }
+    double * dst = (std::string(k) == "step_max") ? out.step_max : out.step_rate;
     dst[0] = y[k][0].as<double>();
     dst[1] = y[k][1].as<double>();
   }
   for (const auto & kv : y) {
     const std::string k = kv.first.as<std::string>();
-    if (std::find(known.begin(), known.end(), k) == known.end()) {
+    if (std::find(known.begin(), known.end(), k) == known.end() &&
+      !legacyCmdKey(k, "gait.yaml", ev))
+    {
       ev.warn("gait.yaml の知らないキー \"" + k + "\" は無視した");
     }
   }
   ev.info(
     fmt(
-      "歩行 z_c=%.3fm T=%.2fs 両足支持 %.2fs W=%.3fm v_max=(%.2f, %.2f)",
-      out.z_c, out.t_step, out.ds_time, out.foot_spacing, out.v_max[0], out.v_max[1]));
+      "歩行 z_c=%.3fm T=%.2fs 両足支持 %.2fs W=%.3fm 歩幅の上限 (%.1f, %.1f)mm",
+      out.z_c, out.t_step, out.ds_time, out.foot_spacing, out.step_max[0] * 1000.0,
+      out.step_max[1] * 1000.0));
 }
 
 void checkGait(const rwc::GaitParams & gait, EventQueue & ev)
@@ -117,20 +151,21 @@ void checkGait(const rwc::GaitParams & gait, EventQueue & ev)
     ev.warn(fmt("ds_time %.3f は負。0 (両足支持なし) として扱われる", gait.ds_time));
   } else if (gait.ds_time > 0.0) {
     const rwc::DsConsts c = gait.ds_consts();
-    const double step = gait.ds_time + gait.t_step;
+    const double step = gait.step_period();
     ev.info(
       fmt(
-        "両足支持 %.2fs + 単脚支持 %.2fs = 1 歩 %.2fs。歩く速さは指令の %.0f%% (歩幅は v·t_step)。"
+        "両足支持 %.2fs + 単脚支持 %.2fs = 1 歩 %.2fs。前進の最高速 %.3f m/s (歩幅 %.0fmm / 1 歩)。"
         " 1 歩の増幅 e^{ωT} = %.0f、ずれの吸収に要る着地点のずらし %.1f 倍",
-        gait.ds_time, gait.t_step, step, 100.0 * gait.t_step / step, c.e, c.ed / c.kappa));
+        gait.ds_time, gait.t_step, step, gait.step_max[0] / step, gait.step_max[0] * 1000.0,
+        c.e, c.ed / c.kappa));
     if (gait.ds_time > 0.4 + 1e-9) {
-      // 2026-09-18 の走査 (gait.yaml の ds_time の注記): a_max (0.06, 0.03) では
-      // 0.4s は通り、0.5s は全速前進からの停止でも計画が発散した
+      // 2026-09-18 の走査 (gait.yaml の ds_time の注記): T=0.60・step_rate (0.036, 0.018)
+      // (当時の a_max (0.06, 0.03)) では 0.4s は通り、0.5s は全速前進からの停止でも発散した
       ev.warn(
         fmt(
-          "ds_time %.2fs は長い。a_max (%.2f, %.2f) のままだと指令の変化を着地点で吸収しきれず"
-          "計画が発散しうる (0.5s で全速前進からの停止が発散した)。a_max を下げること",
-          gait.ds_time, gait.a_max[0], gait.a_max[1]));
+          "ds_time %.2fs は長い。step_rate (%.3f, %.3f) のままだと指令の変化を着地点で吸収しきれず"
+          "計画が発散しうる (0.5s で全速前進からの停止が発散した)。step_rate を下げること",
+          gait.ds_time, gait.step_rate[0], gait.step_rate[1]));
     }
   }
   if (sl.lands && sl.touch_phase < gait.swing_lock_phase) {
@@ -449,7 +484,9 @@ void loadStaticGait(const std::string & path, rwc::StaticGaitParams & out, Event
     const auto it = std::find_if(
       fields.begin(), fields.end(), [&k](const rwc::StaticGaitField & f) {return k == f.name;});
     if (it == fields.end()) {
-      ev.warn("static_gait.yaml の知らないキー \"" + k + "\" は無視した");
+      if (!legacyCmdKey(k, "static_gait.yaml", ev)) {
+        ev.warn("static_gait.yaml の知らないキー \"" + k + "\" は無視した");
+      }
       continue;
     }
     const YAML::Node & n = kv.second;
@@ -464,10 +501,10 @@ void loadStaticGait(const std::string & path, rwc::StaticGaitParams & out, Event
   ev.info(
     fmt(
       "静歩行 (%s): W=%.3fm / zmp_tol %.1fmm / 振り出し %.2fs / 足上げ %.0fmm / "
-      "重心の横ずらし %+.1fmm / 歩幅 = v x %.2fs / v_max=(%.2f, %.2f)",
+      "重心の横ずらし %+.1fmm / 歩幅の上限 (%.1f, %.1f)mm",
       path.c_str(), out.foot_spacing, out.zmp_tol * 1000.0, out.t_swing,
-      out.swing_height * 1000.0, out.com_offset_y * 1000.0, out.stride_time,
-      out.v_max[0], out.v_max[1]));
+      out.swing_height * 1000.0, out.com_offset_y * 1000.0,
+      out.step_max[0] * 1000.0, out.step_max[1] * 1000.0));
 }
 
 void checkStaticGait(const rwc::StaticGaitParams & stat, EventQueue & ev)
@@ -567,8 +604,9 @@ template<typename F>
 int runWalkProfiles(const WalkSetup & walk, const BodyPose & home, int thin, F fn)
 {
   const bool st = walk.isStatic();
-  const double vx = st ? walk.stat.v_max[0] : walk.gait.v_max[0];
-  const double vy = st ? walk.stat.v_max[1] : walk.gait.v_max[1];
+  // 指令は歩幅 [m/歩]。上限 step_max で回す
+  const double vx = st ? walk.stat.step_max[0] : walk.gait.step_max[0];
+  const double vy = st ? walk.stat.step_max[1] : walk.gait.step_max[1];
   const double dx = 0.8 * vx, dy = 0.625 * vy;     // 斜めは楕円制限の内側
   const WalkProfile profs[] = {
     {"前進", {vx, 0.0}, {0.0, 0.0}, false},

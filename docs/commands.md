@@ -198,6 +198,14 @@ ros2 launch roboone_behavior behavior.launch.py                    # 行動層�
 ros2 launch roboone_behavior behavior.launch.py detector:=true camera:=true
 ros2 launch roboone_behavior behavior.launch.py techniques:="[]"   # 技を出さない
 ros2 launch roboone_teleop teleop.launch.py
+ros2 run roboone_ui ui_node      # OLED / LED / ブザーのドライバ
+ros2 run roboone_ui ui_status    # /motion/state・/autonomy・/behavior/state → /ui/*（ui:=true で両方上がる）
+
+# ui_status を機体なしで確かめる（motion の状態を手で流す。OLED/LED/ブザーは ui_node が要る）
+Q="--qos-durability transient_local --qos-reliability reliable"
+ros2 topic pub --once $Q /motion/state std_msgs/msg/String "{data: RELAX}"
+ros2 topic pub --once $Q /motion/state std_msgs/msg/String "{data: HOLD}"
+ros2 topic pub --once $Q /autonomy std_msgs/msg/Bool "{data: true}"
 ros2 launch roboone_motion motion.launch.py                      # motion だけ
 ros2 launch roboone_motion motion.launch.py allow_torque:=false  # 読むだけ
 ros2 launch roboone_motion motion.launch.py dry_run:=true        # バスも開かない
@@ -241,9 +249,11 @@ ros2 topic pub -t 3 /cmd_motion std_msgs/msg/String "{data: squat}"   # 動作�
 ros2 topic pub -t 3 /cmd_motion std_msgs/msg/String "{data: hold}"
 # ↑ コントローラからは R1（デッドマン）を押しながら十字キー 下 でも出せる
 
-# パンチ（★機体が動く。腰を回すので足裏が地面をこする。足元を空けておくこと）
-ros2 topic pub -t 3 /cmd_motion std_msgs/msg/String "{data: punch_r}"      # 右（腰 +20deg）
-ros2 topic pub -t 3 /cmd_motion std_msgs/msg/String "{data: punch_l}"      # 左（腰は回らない）
+# パンチ（★機体が動く。腰 ID7 を回す。足は動かさない）。2026-09-26 から腰は ID7 で回す
+ros2 topic pub -t 3 /cmd_motion std_msgs/msg/String "{data: punch_r}"      # 右（当てる瞬間の腰 +20deg）
+ros2 topic pub -t 3 /cmd_motion std_msgs/msg/String "{data: punch_l}"      # 左（同 -20deg。左右対称）
+# 狙いの角度を付ける（技名@deg。当てる瞬間の腰の角度。+ が左回り。±45deg に丸める）
+ros2 topic pub -t 3 /cmd_motion std_msgs/msg/String "{data: punch_l@-5.0}"
 
 # 起き上がり（★機体が動く。トルクを入れた状態でしか意味が無いので、実行前に確認を取る。
 #   実装中の検証は allow_torque:=false で立ち上げ、/motion/state と /joint_states で見る）
@@ -362,6 +372,62 @@ ros2 run roboone_motion motion_node --ros-args -p dry_run:=true -p allow_torque:
 `imu_rx_lag`（受信時刻 − header.stamp）は RealSense が機器の時計を換算した stamp なので
 **約 −20ms の定数が乗る**（2026-09-16 実測）。絶対の遅れではない。受信間隔は p50 5.0ms /
 p99 5.7ms / 最大 27ms（0.5% が 8ms 超）。
+
+## 推定 ξ と踏み出し補正（dcm.*。2026-09-26）
+
+実測の関節角（FK）と IMU から支持足を基準にした重心と ξ を推定し、計画の ξ とのずれを
+動歩行の着地点へ足す（`dcm_estimator.hpp`、walk_core の入力 `xi_fb`）。
+**`dcm.gain_x` / `dcm.gain_y` の既定は 0**（推定して `/motion/dcm` に出すだけで、計画は純 FF のまま）。
+★ゲインを上げて効くのは、トルクを入れて歩かせたときだけ。**トルクを入れる操作はその都度確認を取る**。
+
+```bash
+# 1) 検算（実機なし）。[12] が推定の向き・遅れの合わせ方・付け直しを見る
+ros2 run roboone_motion motion_selftest 2>&1 | sed -n '/\[12\]/,$p'
+python3 -m pytest src/roboone_walk_ref/test/test_walk_core.py -k "xi_fb or push" -q   # 理想化した押し試験
+python3 src/roboone_walk_core/tools/compare_walk_engines.py --engine dynamic           # 押しの閉ループも 3 実装で照合
+
+# 2) 推定の向きを見る（トルクなし。バスは開いて読む）。推定が回るのは HOLD / WALK の間だけで、
+#    IMU (/camera/imu) も要るので bringup で上げる（motion.launch.py 単体では joy / teleop も
+#    RealSense も上がらず、Options でホームに入れないので valid が 0 のまま）
+ros2 launch roboone_bringup roboone.launch.py allow_torque:=false
+#   Options 長押しで HOLD に入れてから、別の端末で。
+#   機体を手で前・右へ傾けて xi_x が + / xi_y が − へ動けば向きは合っている
+#   (100Hz のうち 20 通に 1 回だけ出す)
+ros2 topic echo --full-length /motion/dcm | python3 -u -c "
+import sys,yaml
+buf,n=[],0
+for line in sys.stdin:
+    if line.strip()!='---': buf.append(line); continue
+    d=yaml.safe_load(''.join(buf)); buf=[]; n+=1
+    if n%20: continue
+    v=dict(zip(d['layout']['dim'][0]['label'].split(','), d['data']))
+    print('valid %.0f  xi (%+6.1f,%+6.1f)  ref (%+6.1f,%+6.1f)  err (%+5.1f,%+5.1f) mm' % (v['valid'],
+          v['xi_x']*1e3, v['xi_y']*1e3, v['ref_x']*1e3, v['ref_y']*1e3, v['err_x']*1e3, v['err_y']*1e3))
+"
+
+# 3) ゲインを入れる（★トルクを入れて歩かせている状態で効く。横から先、少しずつ）
+ros2 param set /motion dcm.gain_y 0.3
+ros2 param set /motion dcm.delay 0.08          # 実機が計画から遅れて付いてくる時間
+ros2 param set /motion dcm.com_offset_z 50.0   # 重心が骨盤原点より上にあるとき [mm]
+ros2 param dump /motion | grep -A14 "dcm:"
+```
+
+見るもの（`/motion/dcm`。100Hz、bag にも入る。並びは `motion_node.cpp` の `kDcmFields`）:
+
+| 項目 | 意味 |
+|---|---|
+| `valid` / `active` | 推定できたか（IMU と両側の実測が新しい）/ 補正を出す条件か（gain ≠ 0 かつ STEP） |
+| `xi_x` / `xi_y` | 推定 ξ̂ [m]（計画の座標）。`com_*` と `vel_*`（うち `vrot_*` がジャイロ、`vjoint_*` が関節の分）から |
+| `ref_x` / `ref_y` | `dcm.delay` だけ遅らせた計画の ξ（着地の付け直し込み） |
+| `err_x` / `err_y` | ずれ ξ̂ − ref（LPF 後）。**押されたときだけ出る**状態が正しい |
+| `fb_x` / `fb_y` | 計画へ渡した補正 = gain × err × e^{ω(delay + dt)}（上限 `dcm.fb_max`） |
+| `shift_x` / `shift_y` | 計画が着地で ξ を付け直した量の累計 |
+
+合わせ方: gain 0 で歩かせて、`err` が毎歩同じ形で出るなら `dcm.delay`（遅れ）、胴体の傾きに
+比例して出るなら `dcm.com_offset_z`（重心の高さ）を直し、押したときだけ `err` が立つ状態に
+してからゲインを上げる。★受けられる押しは小さい（着地点のずらしの上限 `step_clamp_*` を
+1 歩の伸び e^{ω(Td+Ts)}（今 約 11 倍）で割ったくらい。ξ で数 mm）。超えると着地点が
+クランプに当たって計画ごと発散する。
 
 ## 荷重の前送り（load_ff。脚が縮む分を先に伸ばす）
 
@@ -759,8 +825,8 @@ sed -E 's/^t_step: [0-9.]+/t_step: 0.35/' /tmp/g_head.yaml > /tmp/g_t.yaml
 ros2 run roboone_motion motion_selftest --gait /tmp/g_t.yaml 2>&1 | grep -c '★NG'
 ```
 
-★**[7] の「指令を止めたら HOLD に戻る」は 1 歩を短くすると落ちる。** 停止シーケンス
-（指令の減速 `a_max` ≒ 1.7s + 揃える歩 + `walk_idle_hold`）は秒で決まるのに、テストの
+★**[5] の「指令を止めたら HOLD に戻る」は 1 歩を短くすると落ちる**（2026-09-26 に節番号を確認。以前は [7] と書いていた）。停止シーケンス
+（指令の減速 `step_rate` ≒ 1.7s + 揃える歩 + `walk_idle_hold`）は秒で決まるのに、テストの
 待ちは「1 歩（`ds_time` + `t_step`）× 5」なので、1 歩 0.65s = 3.25s なら通り、
 0.40s = 2.0s では足りない。`t_step` 0.35 と `ds_time` 0.05 はそれぞれ単独でも落ちる。
 **値を確定させるときにテスト側の待ちを直すこと**（`foot_spacing` と `swing_height` は
@@ -798,7 +864,7 @@ python3 src/roboone_viz/roboone_viz/gen_walk_viz.py --serve 8100 --no-reach
 # --map で到達域の ASCII マップ、--bend で曲げ角 [deg]、--t-step で歩周期を変える
 ./build/roboone_walk_core/gait_from_kinematics --bend 30 --map
 
-# 歩周期 T を変えるときの下敷き。T ごとの e^{ωT} / a_max 上限 / v_max を並べて見る
+# 歩周期 T を変えるときの下敷き。T ごとの e^{ωT} / step_rate 上限 / step_max を並べて見る
 for T in 0.40 0.30 0.28 0.25; do echo "== T=$T"; \
   install/roboone_walk_core/lib/roboone_walk_core/gait_from_kinematics --t-step $T \
   | sed -n '/歩行パラメータの目安/,$p'; done
@@ -821,14 +887,17 @@ T を変えたら**連動して直す値**（放置すると別の壊れ方を�
 - `step_clamp_in` > `(foot_spacing/2) / e^{ωT}`（＝停止準備歩の `b_stop`）
   下回ると準備歩の着地が必ずクランプに当たり、横歩きから止まると公称より
   広い立位で止まる。
-- `a_max` は `a·T² (1 + 1/(e^{ωT}∓1)) < クランプ` の 6 割。
-  `gait_from_kinematics --t-step <T>` が上限を印字する。
-- **`v_max` は T に比例して歩幅になる (`歩幅 = v * T`)。T を伸ばしたら下げる。**
-  `gait_from_kinematics` が出す `v_max` は**接地面 (z = -z_c) の到達域だけ**から
+- `step_rate` は、1 歩の歩幅の変化 `ΔL = step_rate·(ds_time + t_step)` が
+  `ΔL (1 + 1/(e^{ωT}∓1)) < クランプ` の 6 割に収まる値。**1 歩の時間を延ばすと下げる。**
+  `gait_from_kinematics --t-step <T>` が上限を印字する（両足支持なしの式）。
+  （2026-09-26 までは速度の `a_max` で `a·T² (…) < クランプ`。歩幅にすると a·T）
+- **指令は歩幅 [m/歩] なので、T を変えても `step_max` の歩幅は変わらない**（2026-09-26 から。
+  それまでは `v_max` × T が歩幅で、T を伸ばすと歩幅が伸びた）。ただし
+  `gait_from_kinematics` が出す `step_max` は**接地面 (z = -z_c) の到達域だけ**から
   逆算した値で、遊脚頂点での前後到達域を見ていない。頂点は接地面よりずっと狭い
-  （50 mm で 前 56 / 後 37 mm、接地面は 前 148 / 後 142 mm）ので、
-  T が長いときはツールの値をそのまま入れると足先が到達域を出る。
-  例: T=0.60 で `v_max=[0.15,0.08]` にすると頂点の前後が ±49 mm になり後ろが届かない。
+  （50 mm で 前 56 / 後 37 mm、接地面は 前 148 / 後 142 mm）ので、ツールの値を
+  そのまま入れると足先が到達域を出ることがある。
+  例: 歩幅 (90, 48) mm（T=0.60 で旧 `v_max=[0.15,0.08]`）にすると頂点の前後が ±49 mm になり後ろが届かない。
 - **`t_step` の下限は `swing_height` を出せるサーボ速度で決まる。**
   上昇区間は `0.45 T` しかない。膝サーボは足先 1 mm の持ち上げに約 0.31 deg 動く
   （`gait_from_kinematics --bend N` を振ると出る。曲げ角を変えると足先はほぼ真上に
@@ -862,8 +931,11 @@ colcon build --packages-select roboone_walk_core roboone_walk_ref roboone_motion
 python3 -m pytest src/roboone_walk_ref/test/test_walk_core.py
 python3 src/roboone_walk_core/tools/compare_walk_engines.py   # 「照合: 全て一致」
 #   両足支持 (ds_time > 0) のケースも 3 実装で比べる (JS は 2026-09-19 に移植)
-./build/roboone_walk_core/walk_dump 0.10 0 4.5 10 0.005 ds_time=0.4 | head   # key=value で上書き
-node src/roboone_viz/roboone_viz/walkcore.js 0.10 0 4.5 10 0.005 ds_time=0.4 | head  # JS も同じ引数
+#   引数の 1, 2 番目は歩幅 [m/歩] (2026-09-26 から。それまでは速度)
+./build/roboone_walk_core/walk_dump 0.06 0 4.5 10 0.005 ds_time=0.4 | head   # key=value で上書き
+node src/roboone_viz/roboone_viz/walkcore.js 0.06 0 4.5 10 0.005 ds_time=0.4 | head  # JS も同じ引数
+#   push_x / push_y: t=2.0 で ξ をずらして踏み出し補正 (xi_fb) を閉ループで回す (照合用)
+./build/roboone_walk_core/walk_dump 0.035 0 4.5 10 0.005 t_step=0.35 push_x=0.003 | tail -3
 
 # 膝 4 節リンク 3D（デモ / 実機追従）
 python3 src/roboone_viz/roboone_viz/serve_knee3d.py --demo
@@ -1435,6 +1507,42 @@ ros2 param list /behavior
 ```bash
 ros2 topic pub --once /autonomy std_msgs/Bool "data: true"
 ros2 topic pub --once /autonomy std_msgs/Bool "data: false"
+```
+
+### 攻撃の狙い（腰 ID7 で向きを合わせる。2026-09-26）
+
+間合いに入った相手に、**相手のいる側の腕**で、当てる瞬間の腰の角度 ψ を付けて
+`/cmd_motion "punch_l@8.3"` の形で撃つ（`roboone_behavior/behavior/aim.py`）。
+ψ は拳の線（肩から前へ）が相手を通る角度で、`ψ_R = β + asin(s/ρ)` / `ψ_L = β − asin(s/ρ)`。
+**|ψ| が 40deg（規則の正面 ±45deg − 余裕 5deg）を超える相手には撃たない。**
+正面の相手には左右を交互に出す。
+
+- **技の間は `/opponent` を捨てる。** カメラは胴に付いていて腰と一緒に回るため。
+  再生中と、終わってから `tune.motion_blank_after`（0.2s）は追跡も転倒判定も止める。
+- **次の技の前に `tune.restrike_wait`（0.7s = 転倒判定の門）だけ相手を見る。** 倒れた相手を
+  続けて打たないため（規則 10.2(b)(i)）。連打の間隔は約 2.0s になる。縮めれば速くなるが、
+  倒れた相手をもう 1 発打ちうる。
+- 設定は `behavior.yaml` の `robot.aim` / `punch_right` / `punch_left` / `shoulder_offset`
+  （**未実測 0.10m**）と `tune.aim_*`。`robot.*` は起動時に固定。狙わない（技の列を順に出す）
+  なら `robot.aim: false`。
+- motion 側は `motions.yaml` の技の `aim: {axis: R7, default, limit}`。その技の R7 は
+  「狙いからの差」。角度の無い要求（teleop の ○ / □）は `default`（右 +20 / 左 -20）。
+
+**★実機の前に R7 の符号を確かめる（トルクを入れない）。** 前提は「上から見て左回り
+（右肩が前に出る向き）が +」。motion_teach を開き、腰を手で左へ回して R7 が + に振れるか見る。
+− なら `motion_node.yaml` の `arm_invert` に `"R7"` を足す（`motion_teach.cpp` の既定の
+`arm_invert` も同じに揃える）。
+
+```bash
+ros2 run roboone_motion motion_teach --out /tmp/aim_sign.yaml   # 読むだけ。起動時にトルク OFF を 1 回書く
+
+# 検算（実機なし）。[11] が全部 ok になること
+ros2 run roboone_motion motion_selftest | sed -n '/^\[11\]/,$p'
+cd src/roboone_behavior && python3 -m pytest test/test_behavior.py -q \
+    -k "aim or arm or strike or waist or knockdown or fist"
+
+# 自律で撃っている技と狙い（/behavior/debug の末尾 3 列 = aim_psi [rad] / aim_side (-1 右 +1 左) / blank）
+ros2 topic echo /cmd_motion
 ```
 
 ## ログ（rosbag）

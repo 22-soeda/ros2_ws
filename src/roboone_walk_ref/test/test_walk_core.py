@@ -7,19 +7,22 @@ docs/ros2_walk_implementation.pdf §9 の「ROS なしの単体テスト」に�
   * START → STEP → STOP の一連で ξ が発散せず中点に収束する
   * 同じ入力列で同じ出力列が出る (決定性)
 IK の往復テストは roboone_kinematics 側にある。
+
+指令は歩幅 [m/歩] (2026-09-26 から)。数値は既定の T = 0.60 s で旧速度指令を換算したもの
+(例: 旧 0.10 m/s = 歩幅 0.06 m)。
 """
 
 import math
 
 import pytest
 
-from roboone_walk_ref.walk_core import (GaitParams, IDLE, STEP, WalkEngine)
+from roboone_walk_ref.walk_core import (GaitParams, IDLE, LEFT, STEP, WalkEngine)
 
 DT = 0.005
 
 
 def run(cmd_fn, t_end, engine=None):
-    """cmd_fn(t) -> (vx, vy) を t_end 秒流して出力列を返す。"""
+    """cmd_fn(t) -> (sx, sy) [m/歩] を t_end 秒流して出力列を返す。"""
     e = engine or WalkEngine()
     outs = []
     for i in range(int(round(t_end / DT))):
@@ -27,8 +30,8 @@ def run(cmd_fn, t_end, engine=None):
     return e, outs
 
 
-def stop_after(t_stop, vx, vy):
-    return lambda t: (vx, vy) if t < t_stop else (0.0, 0.0)
+def stop_after(t_stop, sx, sy):
+    return lambda t: (sx, sy) if t < t_stop else (0.0, 0.0)
 
 
 # ---------------------------------------------------------------- 力学の整合
@@ -36,7 +39,7 @@ def test_com_follows_lipm():
     """重心が ẍC = ω²(xC − p) を満たすこと (歩の内部、ZMP 一定の区間で確認)。"""
     p = GaitParams()
     w2 = p.omega ** 2
-    _, outs = run(stop_after(3.0, 0.10, 0.0), 5.0)
+    _, outs = run(stop_after(3.0, 0.06, 0.0), 5.0)
     checked = 0
     for k in range(1, len(outs) - 1):
         a, b, c = outs[k - 1], outs[k], outs[k + 1]
@@ -57,7 +60,7 @@ def test_com_follows_lipm():
 def test_xi_closed_form():
     """ξ が ξ̇ = ω(ξ − p) の閉形式に乗っていること。"""
     p = GaitParams()
-    _, outs = run(stop_after(3.0, 0.10, 0.03), 5.0)
+    _, outs = run(stop_after(3.0, 0.06, 0.018), 5.0)
     for k in range(len(outs) - 1):
         a, b = outs[k], outs[k + 1]
         if not (a.state == b.state == STEP) or a.zmp != b.zmp:
@@ -72,7 +75,7 @@ def test_xi_closed_form():
 def test_zmp_stays_under_feet():
     """ZMP 参照が常に接地している足の凸包 (線分近似 + 足裏半長) の中にあること。"""
     half_foot = 0.05   # 足裏の半長のつもりの余裕
-    _, outs = run(stop_after(3.0, 0.12, 0.04), 6.0)
+    _, outs = run(stop_after(3.0, 0.072, 0.024), 6.0)
     for o in outs:
         lf, rf = o.left_foot, o.right_foot
         grounded = [f for f in (lf, rf) if f[2] < 1e-9]
@@ -90,14 +93,14 @@ def _dist_to_segment(pt, a, b):
 
 
 # ------------------------------------------------------------ 収束と停止姿勢
-@pytest.mark.parametrize('vx,vy', [
-    (0.10, 0.0), (0.15, 0.0), (-0.10, 0.0),
-    (0.0, 0.06), (0.0, -0.06), (0.08, 0.05), (-0.08, -0.05),
+@pytest.mark.parametrize('sx,sy', [
+    (0.06, 0.0), (0.09, 0.0), (-0.06, 0.0),
+    (0.0, 0.036), (0.0, -0.036), (0.048, 0.03), (-0.048, -0.03),
 ])
-def test_start_walk_stop_converges(vx, vy):
+def test_start_walk_stop_converges(sx, sy):
     """全方向で START → STEP → STOP が完走し、足が揃って ξ が中点に収束すること。"""
     p = GaitParams()
-    e, outs = run(stop_after(4.0, vx, vy), 8.0)
+    e, outs = run(stop_after(4.0, sx, sy), 8.0)
     o = outs[-1]
     assert o.state == IDLE
     lf, rf = o.left_foot, o.right_foot
@@ -115,14 +118,14 @@ def test_start_walk_stop_converges(vx, vy):
         assert abs(oo.xi[0]) < 2.0 and abs(oo.xi[1]) < 2.0
 
 
-@pytest.mark.parametrize('vx,vy,ex,ey', [
-    (0.10, 0.0, 1, 0), (-0.10, 0.0, -1, 0),
-    (0.0, 0.06, 0, 1), (0.0, -0.06, 0, -1),
-    (0.08, 0.05, 1, 1), (0.08, -0.05, 1, -1),
+@pytest.mark.parametrize('sx,sy,ex,ey', [
+    (0.06, 0.0, 1, 0), (-0.06, 0.0, -1, 0),
+    (0.0, 0.036, 0, 1), (0.0, -0.036, 0, -1),
+    (0.048, 0.03, 1, 1), (0.048, -0.03, 1, -1),
 ])
-def test_net_displacement_direction(vx, vy, ex, ey):
+def test_net_displacement_direction(sx, sy, ex, ey):
     """正味の移動が指令の方向を向くこと (回転なしの平行移動)。"""
-    e, outs = run(stop_after(4.0, vx, vy), 8.0)
+    e, outs = run(stop_after(4.0, sx, sy), 8.0)
     o = outs[-1]
     mid = [(o.left_foot[0] + o.right_foot[0]) / 2,
            (o.left_foot[1] + o.right_foot[1]) / 2]
@@ -138,7 +141,7 @@ def test_net_displacement_direction(vx, vy, ex, ey):
 
 def test_feet_never_cross():
     """左足は常に右足より左 (y_L > y_R)。脚同士の干渉なし。"""
-    for cmd in [(0.12, 0.0), (0.0, 0.08), (0.0, -0.08), (0.10, 0.06), (-0.10, -0.06)]:
+    for cmd in [(0.072, 0.0), (0.0, 0.048), (0.0, -0.048), (0.06, 0.036), (-0.06, -0.036)]:
         _, outs = run(stop_after(4.0, *cmd), 8.0)
         for o in outs:
             gap = o.left_foot[1] - o.right_foot[1]
@@ -147,9 +150,9 @@ def test_feet_never_cross():
 
 def test_lateral_leads_with_travel_side_foot():
     """横移動は進行方向側の足から踏み出すこと。"""
-    e, _ = run(stop_after(2.0, 0.0, 0.06), 3.0)
+    e, _ = run(stop_after(2.0, 0.0, 0.036), 3.0)
     assert e.steps[0].support == -1     # 左へ → 右足支持で左足から
-    e, _ = run(stop_after(2.0, 0.0, -0.06), 3.0)
+    e, _ = run(stop_after(2.0, 0.0, -0.036), 3.0)
     assert e.steps[0].support == +1     # 右へ → 左足支持で右足から
 
 
@@ -157,7 +160,7 @@ def test_lateral_leads_with_travel_side_foot():
 def test_deterministic():
     """同じ入力列で同じ出力列 (文書 §1.3)。"""
     def cmd(t):
-        return (0.08 * math.sin(t), 0.04 * math.cos(1.3 * t))
+        return (0.048 * math.sin(t), 0.024 * math.cos(1.3 * t))
     _, a = run(cmd, 6.0)
     _, b = run(cmd, 6.0)
     for oa, ob in zip(a, b):
@@ -169,9 +172,9 @@ def test_command_shaping_saturates():
     p = GaitParams()
     e, outs = run(lambda t: (10.0, 10.0), 3.0)
     for o in outs:
-        assert abs(o.v[0]) <= p.v_max[0] + 1e-9
-        assert abs(o.v[1]) <= p.v_max[1] + 1e-9
-        s = math.hypot(o.v[0] / p.v_max[0], o.v[1] / p.v_max[1])
+        assert abs(o.step[0]) <= p.step_max[0] + 1e-9
+        assert abs(o.step[1]) <= p.step_max[1] + 1e-9
+        s = math.hypot(o.step[0] / p.step_max[0], o.step[1] / p.step_max[1])
         assert s <= 1.0 + 1e-6
 
 
@@ -181,7 +184,7 @@ def test_landing_within_clamp():
 
     def cmd(t):
         # 荒い指令変化でもクランプ内
-        return (0.15, 0.08) if int(t * 2) % 2 == 0 else (-0.15, -0.08)
+        return (0.09, 0.048) if int(t * 2) % 2 == 0 else (-0.09, -0.048)
     e, _ = run(cmd, 8.0)
     walked = [r for r in e.steps if r.p_land is not None]
     assert len(walked) > 5
@@ -194,7 +197,7 @@ def test_landing_within_clamp():
 def test_swing_foot_height_profile():
     """遊脚が持ち上がって頂点 h_sw に達し、着地で 0 に戻ること。"""
     p = GaitParams()
-    _, outs = run(stop_after(3.0, 0.10, 0.0), 5.0)
+    _, outs = run(stop_after(3.0, 0.06, 0.0), 5.0)
     zmax = max(max(o.left_foot[2], o.right_foot[2]) for o in outs)
     assert zmax == pytest.approx(p.swing_height, abs=2e-3)
     for o in outs:
@@ -205,9 +208,9 @@ def test_swing_foot_height_profile():
 def test_estop_freezes():
     e = WalkEngine()
     for i in range(200):
-        e.update(0.1, 0.0, DT)
-    o1 = e.update(0.1, 0.0, DT, estop=True)
-    o2 = e.update(0.1, 0.0, DT, estop=False)   # ラッチ: 解除は reset (home 技) から
+        e.update(0.06, 0.0, DT)
+    o1 = e.update(0.06, 0.0, DT, estop=True)
+    o2 = e.update(0.06, 0.0, DT, estop=False)   # ラッチ: 解除は reset (home 技) から
     assert o1.state == 'ESTOP' and o2.state == 'ESTOP'
     assert o1.left_foot == o2.left_foot and o1.xi == o2.xi
 
@@ -216,7 +219,7 @@ def test_estop_freezes():
 def test_ds_default_is_off():
     """ds_time の既定は 0 で、両足支持の出力は立たない (従来と同じ)。"""
     assert GaitParams().ds_time == 0.0
-    _, outs = run(stop_after(3.0, 0.10, 0.0), 6.0)
+    _, outs = run(stop_after(3.0, 0.06, 0.0), 6.0)
     assert not any(o.double_support for o in outs)
 
 
@@ -229,7 +232,7 @@ def test_ds_dcm_follows_moving_zmp():
     """
     p = GaitParams(ds_time=0.4)
     w = p.omega
-    _, outs = run(stop_after(3.0, 0.08, 0.02), 6.0, WalkEngine(p))
+    _, outs = run(stop_after(3.0, 0.048, 0.012), 6.0, WalkEngine(p))
     checked = 0
     for k in range(len(outs) - 1):
         a, b = outs[k], outs[k + 1]
@@ -246,14 +249,14 @@ def test_ds_dcm_follows_moving_zmp():
     assert checked > 200
 
 
-@pytest.mark.parametrize('ds,vx,vy', [
-    (0.2, 0.10, 0.0), (0.4, 0.10, 0.0), (0.4, -0.10, 0.0), (0.4, 0.0, 0.04),
-    (0.4, 0.0, -0.04), (0.4, 0.08, 0.025), (0.4, 0.0, 0.0),
+@pytest.mark.parametrize('ds,sx,sy', [
+    (0.2, 0.06, 0.0), (0.4, 0.06, 0.0), (0.4, -0.06, 0.0), (0.4, 0.0, 0.024),
+    (0.4, 0.0, -0.024), (0.4, 0.048, 0.015), (0.4, 0.0, 0.0),
 ])
-def test_ds_start_walk_stop_converges(ds, vx, vy):
+def test_ds_start_walk_stop_converges(ds, sx, sy):
     """両足支持ありでも歩き出して止まり、足が揃って ξ が中点に来ること。"""
     p = GaitParams(ds_time=ds)
-    e, outs = run(stop_after(4.5, vx, vy), 12.0, WalkEngine(p))
+    e, outs = run(stop_after(4.5, sx, sy), 12.0, WalkEngine(p))
     o = outs[-1]
     assert o.state == IDLE
     lf, rf = o.left_foot, o.right_foot
@@ -263,7 +266,7 @@ def test_ds_start_walk_stop_converges(ds, vx, vy):
     assert o.xi[0] == pytest.approx(mid[0], abs=2e-3)
     assert o.xi[1] == pytest.approx(mid[1], abs=2e-3)
     assert max(abs(v) for oo in outs for v in oo.xi) < 1.0
-    # 指令どおりに歩いた区間では着地点のクランプに当たらない (a_max の範囲内)
+    # 指令どおりに歩いた区間では着地点のクランプに当たらない (step_rate の範囲内)
     assert not any(r.clamped for r in e.steps)
 
 
@@ -274,14 +277,14 @@ def test_ds_steady_state_repeats():
     starts = {1: [], -1: []}
     was_ds = False
     for i in range(int(9.0 / DT)):
-        o = e.update(0.0, 0.03, DT)
+        o = e.update(0.0, 0.018, DT)
         if o.double_support and not was_ds and o.state == STEP:
             starts[e.sup].append((o.xi[0] - e.ds_from[0], o.xi[1] - e.ds_from[1]))
         was_ds = o.double_support
     for side in (1, -1):
         s = starts[side]
         assert len(s) >= 3
-        # 立ち上がり (a_max で指令が伸びる間) を過ぎた 2 つを比べる
+        # 立ち上がり (step_rate で指令が伸びる間) を過ぎた 2 つを比べる
         (ax, ay), (bx, by) = s[-2], s[-1]
         assert ax == pytest.approx(bx, abs=1e-4)
         assert ay == pytest.approx(by, abs=1e-4)
@@ -290,7 +293,7 @@ def test_ds_steady_state_repeats():
 def test_ds_outputs_during_double_support():
     """両足支持の間は support=0・phase=0・両足接地で、ZMP は両足の間を動く。"""
     p = GaitParams(ds_time=0.4)
-    _, outs = run(stop_after(3.0, 0.10, 0.03), 8.0, WalkEngine(p))
+    _, outs = run(stop_after(3.0, 0.06, 0.018), 8.0, WalkEngine(p))
     runs, cur = [], 0
     for o in outs:
         if o.double_support:
@@ -309,3 +312,98 @@ def test_ds_outputs_during_double_support():
     n = int(round(p.ds_time / DT))
     assert len(runs) >= 4
     assert all(r == n for r in runs)
+
+
+# ------------------------------------------------------ 踏み出し補正 (xi_fb)
+def test_xi_fb_zero_is_feedforward():
+    """xi_fb = (0, 0) を渡しても、渡さないときと 1 ビットも変わらない (付け直しも 0)。"""
+    p = GaitParams(ds_time=0.2)
+    a, b = WalkEngine(p), WalkEngine(p)
+    for i in range(int(8.0 / DT)):
+        t = i * DT
+        cmd = (0.048, 0.015) if 0.5 <= t < 4.5 else (0.0, 0.0)
+        oa = a.update(*cmd, DT)
+        ob = b.update(*cmd, DT, xi_fb=(0.0, 0.0))
+        assert oa == ob
+        assert ob.xi_shift == (0.0, 0.0)
+
+
+def _run_push(k, push, p, t_push=2.0, t_end=9.0, sx=0.028):
+    """押し試験。実機の ξ = 計画の ξ + e とし、e を ė = ωe で進める (理想化した LIPM)。
+
+    計画と実機は同じ ZMP の上にいるので、ずれ e は ω で伸びる。着地で計画が付け直した分
+    (xi_shift の増分) は計画が実機へ寄ったぶんなので e から引く。t_push で e に push を足し、
+    xi_fb = k e を 1 周期遅れで渡す。STEP 以外では e = 0 (止まっている間のモデルは無い)。
+    戻り値: (エンジン, 出力列, 各周期の |e|)
+    """
+    e = WalkEngine(p)
+    grow = math.exp(p.omega * DT)
+    err, prev, fb, pushed = [0.0, 0.0], (0.0, 0.0), (0.0, 0.0), False
+    outs, errs = [], []
+    for i in range(int(t_end / DT)):
+        t = i * DT
+        o = e.update(sx if 0.5 <= t < 5.0 else 0.0, 0.0, DT, xi_fb=fb)
+        err = [err[j] * grow - (o.xi_shift[j] - prev[j]) for j in (0, 1)]
+        prev = o.xi_shift
+        if not pushed and t >= t_push:
+            pushed = True
+            err = [err[0] + push[0], err[1] + push[1]]
+        if o.state != STEP:
+            err = [0.0, 0.0]
+        fb = (k * err[0], k * err[1])
+        outs.append(o)
+        errs.append(math.hypot(*err))
+        if errs[-1] > 1.0:
+            break
+    return e, outs, errs
+
+
+@pytest.mark.parametrize('ds', [0.0, 0.05])
+@pytest.mark.parametrize('push', [(0.002, 0.0), (-0.002, 0.0), (0.0, 0.0015), (0.0, -0.0015),
+                                  (0.0015, 0.001)])
+def test_push_recovered_only_with_feedback(ds, push):
+    """歩行中の押し (ξ を数 mm ずらす) を、補正ありなら受けきって止まれる。
+
+    補正なし (純 FF) では計画が実機のずれを知らないので、ずれは 1 歩で e^{ω(Td+Ts)} 倍に
+    伸び続ける (実機なら倒れる)。t_step は実機に近い 0.35 s。受けきれる大きさは、着地点の
+    ずらしの上限 (step_clamp_*) を 1 歩の伸び e^{ω(Td+Ts)} で割ったくらいしかない
+    (ξ で 2mm 前後。押す位相にもよる)。
+    """
+    p = GaitParams(t_step=0.35, ds_time=ds)
+    e, outs, errs = _run_push(1.0, push, p)
+    o = outs[-1]
+    assert o.state == IDLE
+    assert o.left_foot[1] - o.right_foot[1] == pytest.approx(p.foot_spacing, abs=1e-3)
+    assert o.left_foot[0] - o.right_foot[0] == pytest.approx(0.0, abs=1e-3)
+    assert max(errs) < 0.03                      # 実機の ξ は計画から 30mm 以内
+    _, _, errs0 = _run_push(0.0, push, p)
+    assert max(errs0) > 0.3                      # 補正なしは発散する
+
+
+def test_push_relative_state_returns_to_nominal():
+    """押しを受けたあと、計画の歩の状態が次の歩で押さないときの値へ戻る。
+
+    歩の状態は、単脚支持に入った周期の支持足から見た ξ (文書 §4.5「1 歩で周期軌道に復帰」)。
+    押しが見えた歩では着地点がずれる。着地で計画の ξ を付け直すので、次の歩からは
+    支持足に対する計画の状態が名目のまま (実機側の 1 周期遅れの残りは次の着地点が吸収する)。
+    """
+    p = GaitParams(t_step=0.35, ds_time=0.05)
+
+    def starts(push):
+        # 各歩の単脚支持に入った周期の、支持足から見た ξ
+        _, outs, _ = _run_push(1.0, push, p)
+        rel, seen = [], None
+        for o in outs:
+            if o.state == STEP and o.support != 0 and o.step_idx != seen:
+                seen = o.step_idx
+                s = o.left_foot if o.support == LEFT else o.right_foot
+                rel.append((o.step_idx, o.xi[0] - s[0], o.xi[1] - s[1]))
+        return rel
+
+    ref = {i: (x, y) for i, x, y in starts((0.0, 0.0))}
+    got = [(i, x, y) for i, x, y in starts((0.002, 0.0015)) if i in ref]
+    d = [math.hypot(x - ref[i][0], y - ref[i][1]) for i, x, y in got]
+    k0 = next(i for i, v in enumerate(d) if v > 1e-6)   # 押しが見えた最初の歩
+    assert d[k0] > 0.002
+    assert len(d) > k0 + 5
+    assert max(d[k0 + 1:]) < 1e-4                # 次の歩からは名目 (0.1mm 以内)

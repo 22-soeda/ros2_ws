@@ -16,7 +16,7 @@ home_deg: 90.0
 buses:
   - port: /dev/feetech_right
     servos:
-      1:   {home: 2095, offset:    47}   # 188.3 deg  (前回の値)
+      1:   {home: 2117, offset:    69}   # 188.3 deg  (前回の値)
       2:   {home: 2094, offset:    46}   # 184.0 deg  (前回の値)
       3:   {home: 2068, offset:    20}   # 181.8 deg  (前回の値)
       4:   {home: 1975, offset:  -117}   # 169.7 deg
@@ -28,7 +28,7 @@ buses:
       10:  {home: 1951, offset:   -97}   # 171.5 deg  (前回の値)
   - port: /dev/feetech_left
     servos:
-      1:   {home: 2009, offset:   -39}   # 178.0 deg  (前回の値)
+      1:   {home: 2039, offset:    -9}   # 178.0 deg  (前回の値)
       2:   {home: 2047, offset:    -1}   # 179.9 deg  (前回の値)
       3:   {home: 2010, offset:   -38}   # 176.7 deg  (前回の値)
       4:   {home: 2174, offset:   126}   # 191.1 deg  (前回の値)

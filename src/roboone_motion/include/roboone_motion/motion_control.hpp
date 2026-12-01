@@ -118,9 +118,18 @@ public:
 
   // --- 外からの指令（購読スレッドから呼ばれる。ロックを持つ）-------------
   void setEstop(bool v) {estop_.store(v);}
-  /// march = その場で足踏み（/cmd_walk の linear.z > 0.5）。速度指令と同じ 1 本の指令
-  /// なので、cmd_timeout で速度がゼロへ落ちるときに足踏みも一緒に切れる。
-  void setWalkCmd(double vx, double vy, double wz, double stamp, bool march = false);
+  /// sx, sy は歩幅 [m/歩]（/cmd_walk の linear.x / y。2026-09-26 までは速度 [m/s]）。
+  /// march = その場で足踏み（/cmd_walk の linear.z > 0.5）。歩幅の指令と同じ 1 本の指令
+  /// なので、cmd_timeout で歩幅がゼロへ落ちるときに足踏みも一緒に切れる。
+  void setWalkCmd(double sx, double sy, double wz, double stamp, bool march = false);
+
+  /// 踏み出し補正: 推定 ξ のずれにゲインを掛けたもの [m]（dcm_estimator.hpp）。
+  /// **制御スレッドから step() の前に毎周期入れる**（ロックを持たない）。次の step() の
+  /// 歩行計画へそのまま渡し、動歩行の通常歩の着地点と着地での ξ の付け直しに効く。
+  /// 入れなければ (0, 0) = 純フィードフォワード。
+  void setWalkFeedback(double fx, double fy) {xi_fb_ = {fx, fy};}
+  /// 技名。"punch_r@12.5" のように '@' の後ろに狙いの角度 [deg] を付けられる
+  /// (motion_library.hpp「狙いを付ける技」)。"home" / "hold" は角度を取らない。
   void requestMotion(const std::string & name);
 
   // --- 1 周期 -----------------------------------------------------------
@@ -200,11 +209,13 @@ private:
   rk::Vec3 stance_off_[kNumSide]{};
   rwc::WalkOutputs walk_out_;
   bool walk_ticked_ = false;       //!< この周期に tickWalk を回したか
+  rwc::Vec2 xi_fb_{0.0, 0.0};      //!< 踏み出し補正 (setWalkFeedback)。制御スレッドだけが触る
   LoadFfParams load_ff_;
   LoadFf load_ff_state_;
   double load_share_[kNumSide]{0.0, 0.0};
   MotionPlayer player_;
   Motion blend_motion_;
+  Motion aimed_motion_;            //!< 狙いを足した技の写し (motion_library.hpp「狙いを付ける技」)
   BodyPose home_pose_, hold_pose_, cur_pose_;
 
   std::atomic<bool> estop_{false};

@@ -188,10 +188,10 @@ ros2 launch roboone_bringup roboone.launch.py teleop_overrides:=~/teleop_overrid
 | `axes.walk_y` | `0` |  | 0 〜 31 | 左右の並行移動 (linear.y) に使う軸番号 |
 | `invert.walk_x` | `false` |  |  | 前後の符号を反転。joy ノードが ROS 規約へ反転済みなので普段は false |
 | `invert.walk_y` | `false` |  |  | 左右の符号を反転 |
-| `scale.x` | `0.06` | m/s | 0 〜 0.5 | スティック全倒しの前後速度。walk_core の v_max (gait.yaml) で頭打ち |
-| `scale.y` | `0.03` | m/s | 0 〜 0.5 | スティック全倒しの左右速度。v_max の y で頭打ち |
-| `accel.x` | `0.15` | m/s² | 0.01 〜 10 | 前後指令の変化率の上限。gait.yaml の a_max より大きくしても motion 側で削られる |
-| `accel.y` | `0.1` | m/s² | 0.01 〜 10 | 左右指令の変化率の上限 |
+| `scale.x` | `0.02` | m | 0 〜 0.1 | スティック全倒しの前後の歩幅 [m/歩]。motion 側 (gait.yaml の step_max) で頭打ち |
+| `scale.y` | `0.01` | m | 0 〜 0.1 | スティック全倒しの左右の歩幅 [m/歩]。step_max の y で頭打ち |
+| `accel.x` | `0.05` | m/s | 0.001 〜 5 | 前後の歩幅の指令が 1 秒に変わってよい量。gait.yaml の step_rate より大きくしても motion 側で削られる |
+| `accel.y` | `0.035` | m/s | 0.001 〜 5 | 左右の歩幅の指令が 1 秒に変わってよい量 |
 
 #### ボタン
 
@@ -232,18 +232,20 @@ ros2 launch roboone_bringup roboone.launch.py teleop_overrides:=~/teleop_overrid
 
 ## 5. よくある調整 — 手順つき
 
-### 5.1 歩く速さを変える (`scale.x` / `scale.y`)
+### 5.1 歩幅を変える (`scale.x` / `scale.y`)
 
-スティックを全部倒したときの速度指令。**歩幅は motion 側で決まる**ので、ここを上げても
-`gait.yaml` の `v_max: [0.15, 0.08]` を超えた分は motion が切る。また指令の変化率は `accel.*` と
-`gait.yaml` の `a_max: [0.15, 0.05]` の**小さい方**で制限される。
+スティックを全部倒したときの **1 歩の歩幅 [m/歩]**。`/cmd_walk` の `linear.x` / `linear.y` に
+そのまま載る (2026-09-26 から。それまでは速度 [m/s] で、歩幅 = 速度 × `t_step` だった)。
+ここを上げても `gait.yaml` の `step_max` (今 `[0.035, 0.014]`) を超えた分は motion が切る。
+また指令の変化率は `accel.*` と `gait.yaml` の `step_rate` の**小さい方**で制限される。
+歩く速さは 歩幅 / (`ds_time` + `t_step`) で、`gait.yaml` の時間を変えると歩幅はそのまま速さが変わる。
 
 1. 機体を支えるか、`allow_torque:=false` で指令だけ見る
 2. `config/ps5_dualsense.yaml` の `scale: x:` を 3 割ずつ上げる (いきなり倍にしない)
 3. `teleop_params --check` に通して teleop を上げ直す (§3.1)
-4. R1 + 左スティック前倒しで歩かせ、`ros2 topic echo /cmd_walk` の `linear.x` が狙いの値になるのを見る
+4. R1 + 左スティック前倒しで歩かせ、`ros2 topic echo /cmd_walk` の `linear.x` が狙いの歩幅になるのを見る
 
-`scale.y` は横歩き。斜めに倒すと x と y が同時に立つので、合成速度は最大 √(x²+y²) になる。
+`scale.y` は横歩き。斜めに倒すと x と y が同時に立ち、motion 側で `step_max` の楕円に縮められる。
 
 ### 5.2 スティックの遊び (`deadzone`)
 
@@ -324,7 +326,7 @@ motion 側の `hold_arm_time` (`roboone_motion/config/motion_node.yaml`)。
 | `autonomy.stop_on_joy_loss` を false にする | 電波が切れても自律が続く。物理スイッチなど別の停止手段を用意してから |
 | `joy_timeout` を大きくする | 電波断からの脱力が遅れる |
 | `rate_hz` を motion の `cmd_timeout` (0.5 s) の逆数に近づける | 少し遅れただけで motion が「指令途絶」と見なす |
-| `accel.*` を大きくする | 速度指令が階段状に飛ぶ。二足はそれだけで転ぶ (motion 側の `a_max` でも削られるが、そちらに頼らない) |
+| `accel.*` を大きくする | 歩幅の指令が階段状に飛ぶ。二足はそれだけで転ぶ (motion 側の `step_rate` でも削られるが、そちらに頼らない) |
 
 ## 7. 困ったとき
 
@@ -350,7 +352,7 @@ python3 -m pytest src/roboone_teleop/test/test_params.py -q     # 表と YAML �
 colcon test --packages-select roboone_teleop && colcon test-result --verbose
 git diff src/roboone_teleop/config/ps5_dualsense.yaml
 git add src/roboone_teleop/config/ps5_dualsense.yaml
-git commit -m "teleop: scale.x を 0.06 -> 0.08 (実機で歩かせて決めた)"
+git commit -m "teleop: scale.x を 0.020 -> 0.025 (実機で歩かせて決めた)"
 ```
 
 コミットメッセージには**なぜその値にしたか**を 1 行残す (「速くした」ではなく「何を見てそう決めたか」)。
@@ -415,10 +417,10 @@ colcon test --packages-select roboone_teleop && colcon test-result --verbose
 ```yaml
 /**:
   ros__parameters:
-    # 速さ (スティック全倒し)
+    # 歩幅 (スティック全倒し)
     scale:
-      x: 0.08          # m/s
-      y: 0.04          # m/s
+      x: 0.025         # m/歩
+      y: 0.012         # m/歩
     # スティックの遊び
     deadzone: 0.15
     # ボタン (joy_probe で読んだ番号)

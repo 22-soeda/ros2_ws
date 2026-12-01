@@ -65,7 +65,7 @@ python3 src/roboone_walk_core/tools/compare_walk_engines.py --engine static
 ```cpp
 #include "roboone_walk_core/walk_engine.hpp"
 roboone_walk_core::WalkEngine eng;          // GaitParams を ROS パラメータから詰める
-auto out = eng.update(vx, vy, 0.005, estop);
+auto out = eng.update(sx, sy, 0.005, estop, xi_fb);   // sx, sy は歩幅 [m/歩]。xi_fb は踏み出し補正
 // out.left_foot_in_pelvis() / right_foot_in_pelvis() を
 // roboone_kinematics の IK に渡す (骨盤水平座標系 {L}、ヨー 0)
 ```

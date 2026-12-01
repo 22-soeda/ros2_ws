@@ -45,7 +45,8 @@ add_library(roboone_motion_core SHARED
   src/motion_library.cpp
   src/motion_control.cpp
   src/imu_attitude.cpp
-  src/stabilizer.cpp)
+  src/stabilizer.cpp
+  src/dcm_estimator.cpp)
 target_include_directories(roboone_motion_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)

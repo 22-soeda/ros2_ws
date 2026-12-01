@@ -1,13 +1,15 @@
 // motion ノード — ros-architecture §3 の「200Hz ループ」の実体。
 //
 //   受け取る: /cmd_walk (geometry_msgs/Twist)  歩行指令。teleop / behavior から 20Hz
-//             (linear.x / linear.y = 速度。**linear.z > 0.5 = その場で足踏み**)
+//             (linear.x / linear.y = **歩幅 [m/歩]** (2026-09-26 まで速度 [m/s])。
+//              **linear.z > 0.5 = その場で足踏み**)
 //             /cmd_motion (std_msgs/String)    技名。イベント時
 //             /estop (std_msgs/Bool)           脱力 / トルクオン。latched
 //             /camera/imu (sensor_msgs/Imu)    RealSense 内蔵 IMU の生値。200Hz
 //   出す:     /motion/state (std_msgs/String)  状態。変化時
 //             /joint_states 他 (10Hz)          記録用の 5 本 (publishTelemetry を見よ)
 //             /motion/stab (Float64MultiArray) 安定化の中身 (publishStab を見よ)
+//             /motion/dcm (Float64MultiArray)  推定 ξ と踏み出し補正 (publishDcm を見よ)
 //   サービス: /motion/imu_zero (std_srvs/Trigger)  立位で IMU の零点を取る
 //
 // ===========================================================================
@@ -22,10 +24,12 @@
 //   motion_config.hpp  設定層    YAML の読み込みと起動時の門
 //   motion_control.hpp 生成層    状態機械・歩行・技の再生
 //   imu_attitude.hpp / stabilizer.hpp   IMU の姿勢推定と、それを使う安定化
+//   dcm_estimator.hpp  推定 ξ と踏み出し補正（次の周期の歩行計画へ渡す）
 //
 // 1 周期はこれだけ:
 //
 //     bank_.states()  ->  codec_.decode()  ->  ctrl_.step()  ->  stab_.update()
+//                     ->  dcm_.update() (-> 次の周期の ctrl_ へ)
 //                     ->  codec_.encode(目標, 補正)  ->  bank_.setTargets()
 //
 // ===========================================================================
@@ -67,6 +71,7 @@
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
 
+#include "roboone_motion/dcm_estimator.hpp"
 #include "roboone_motion/imu_attitude.hpp"
 #include "roboone_motion/motion_config.hpp"
 #include "roboone_motion/motion_control.hpp"
@@ -190,6 +195,79 @@ const LoadParam kLoadParams[] = {
     "1 脚あたりの伸ばし量の上限 [mm]"},
   {"load_ff.rate", 0.0, 200.0, &rm::LoadFfParams::rate,
     "伸ばし量の変化の速さの上限 [mm/s]。動歩行は荷重の割合が歩の境界で飛ぶので要る"},
+};
+
+/// /motion/dcm の並び。**順番を変えたら bag を読む側も直す**（名前は layout にも載せる）。
+/// 座標は歩行計画の世界座標 (x 前 / y 左)。中身は dcm_estimator.hpp。
+constexpr const char * kDcmFields[] = {
+  "t",            //  0 [s] ノードの時計
+  "valid",        //  1 推定できたか (0/1)。IMU と両側の実測が新しいとき
+  "active",       //  2 補正を計画へ出す条件か (0/1)。gain ≠ 0 かつ STEP
+  "w_R",          //  3 右足の重み (計画の ZMP の位置で配る)
+  "w_L",          //  4 左足の重み
+  "com_x",        //  5 [m] 推定した重心 x̂
+  "com_y",        //  6
+  "vel_x",        //  7 [m/s] 推定した重心の速さ ẋ̂
+  "vel_y",        //  8
+  "vrot_x",       //  9 [m/s] そのうち胴体の回転 (ジャイロ) の分
+  "vrot_y",       // 10
+  "vjoint_x",     // 11 [m/s] そのうち関節が動く分
+  "vjoint_y",     // 12
+  "xi_x",         // 13 [m] 推定 ξ̂ = x̂ + ẋ̂/ω
+  "xi_y",         // 14
+  "ref_x",        // 15 [m] 遅らせた計画の ξ (dcm.delay。付け直し込み)
+  "ref_y",        // 16
+  "err_x",        // 17 [m] ずれ e = ξ̂ − ref (LPF 後)
+  "err_y",        // 18
+  "fb_x",         // 19 [m] 計画へ渡した補正 xi_fb
+  "fb_y",         // 20
+  "plan_xi_x",    // 21 [m] 今の計画の ξ (遅らせていない)
+  "plan_xi_y",    // 22
+  "plan_com_x",   // 23 [m] 今の計画の重心
+  "plan_com_y",   // 24
+  "shift_x",      // 25 [m] 計画が着地で ξ を付け直した量の累計 (xi_shift)
+  "shift_y",      // 26
+  "walk_state",   // 27 /motion/stab の walk_state と同じ (-1 = 計画を回していない)
+  "support",      // 28 +1 左足支持 / -1 右足支持 / 0 両足
+  "phase",        // 29 歩の位相
+};
+constexpr std::size_t kDcmN = sizeof(kDcmFields) / sizeof(kDcmFields[0]);
+
+/// 推定 ξ と踏み出し補正（dcm_estimator.hpp）。実行中に変えられる。
+/// **gain の既定は 0**（推定して /motion/dcm に出すだけで、計画は今までと同じ純 FF）。
+struct DcmParam
+{
+  const char * name;
+  double lo, hi;
+  double & (*ref)(rm::DcmParams &);
+  const char * desc;
+};
+const DcmParam kDcmParams[] = {
+  {"dcm.gain_x", 0.0, 1.5, [](rm::DcmParams & p) -> double & {return p.gain[0];},
+    "踏み出し補正のゲイン (前後)。1 で文書 §4.5 の式どおり。0 = 計画へ渡さない (既定)"},
+  {"dcm.gain_y", 0.0, 1.5, [](rm::DcmParams & p) -> double & {return p.gain[1];},
+    "踏み出し補正のゲイン (左右)。文書 §4.5 は横から先に入れる"},
+  {"dcm.delay", 0.0, 0.3, [](rm::DcmParams & p) -> double & {return p.delay;},
+    "実機が計画から遅れて付いてくる時間 τ [s]。遅らせた計画の ξ と比べる"},
+  {"dcm.lpf_hz", 0.0, 100.0, [](rm::DcmParams & p) -> double & {return p.lpf_hz;},
+    "ずれ e の 1 次 LPF [Hz]。0 で素通し"},
+  {"dcm.vel_lpf_hz", 0.0, 100.0, [](rm::DcmParams & p) -> double & {return p.vel_lpf_hz;},
+    "関節の差分で出す速さの 1 次 LPF [Hz]。0 で素通し"},
+  {"dcm.fb_max", 0.0, 0.1, [](rm::DcmParams & p) -> double & {return p.fb_max;},
+    "計画へ渡す補正の上限 [m] (1 軸)"},
+  {"dcm.fb_rate", 0.001, 5.0, [](rm::DcmParams & p) -> double & {return p.fb_rate;},
+    "計画へ渡す補正の変化の速さの上限 [m/s]"},
+  {"dcm.com_offset_x", -100.0, 100.0,
+    [](rm::DcmParams & p) -> double & {return p.com_offset[0];},
+    "骨盤原点から見た重心 [mm] (Σ_U、前 +)。計画は骨盤 = 重心なので既定 0"},
+  {"dcm.com_offset_y", -100.0, 100.0,
+    [](rm::DcmParams & p) -> double & {return p.com_offset[1];},
+    "骨盤原点から見た重心 [mm] (左 +)"},
+  {"dcm.com_offset_z", -100.0, 300.0,
+    [](rm::DcmParams & p) -> double & {return p.com_offset[2];},
+    "骨盤原点から見た重心 [mm] (上 +)。胴体の傾きで重心が動く量に効く"},
+  {"dcm.meas_timeout", 0.02, 1.0, [](rm::DcmParams & p) -> double & {return p.meas_timeout;},
+    "実測 (サーボの読み出し) がこれより古ければ推定しない [s]"},
 };
 
 double steadySec()
@@ -410,6 +488,12 @@ public:
     codec_.configure(&map_, body_pitch_);
     ctrl_.configure(&map_, &lib_, walk_, home_pose_, body_pitch_, ctrl_opt_);
     stab_.configure(&map_, home_pose_, body_pitch_, walk_.swingTiming());
+    {
+      // 推定 ξ は計画の座標で出す。実機の足は計画の足から stance_off だけずれて置かれる
+      rk::Vec3 off[rm::kNumSide];
+      rm::walkStanceOffset(walk_, home_pose_, off);
+      dcm_.configure(walk_.omega(), off, body_pitch_);
+    }
     drain();
 
     // --- 通信 -------------------------------------------------------------
@@ -424,8 +508,8 @@ public:
       "/estop", latchedQos(), [this](std_msgs::msg::Bool::SharedPtr m) {onEstop(*m);});
     sub_walk_ = create_subscription<geometry_msgs::msg::Twist>(
       "/cmd_walk", 10, [this](geometry_msgs::msg::Twist::SharedPtr m) {
-        // linear.z > 0.5 = 足踏み (teleop の R2)。速度と同じ指令に載せてあるので、
-        // 途絶えれば cmd_timeout で一緒に止まる
+        // linear.x / y = 歩幅 [m/歩]。linear.z > 0.5 = 足踏み (teleop の R2)。
+        // 歩幅と同じ指令に載せてあるので、途絶えれば cmd_timeout で一緒に止まる
         ctrl_.setWalkCmd(
           m->linear.x, m->linear.y, m->angular.z, nowSec(), m->linear.z > 0.5);
       });
@@ -451,6 +535,18 @@ public:
       dim.stride = kStabN;
       stab_layout_.dim.push_back(dim);
     }
+    pub_dcm_ = create_publisher<std_msgs::msg::Float64MultiArray>(
+      "/motion/dcm", rclcpp::SensorDataQoS());
+    {
+      std_msgs::msg::MultiArrayDimension dim;
+      for (std::size_t i = 0; i < kDcmN; ++i) {
+        dim.label += (i ? "," : "");
+        dim.label += kDcmFields[i];
+      }
+      dim.size = kDcmN;
+      dim.stride = kDcmN;
+      dcm_layout_.dim.push_back(dim);
+    }
     srv_zero_ = create_service<std_srvs::srv::Trigger>(
       "/motion/imu_zero",
       [this](
@@ -459,6 +555,14 @@ public:
     param_cb_ = add_on_set_parameters_callback(
       [this](const std::vector<rclcpp::Parameter> & ps) {return onSetParams(ps);});
     RCLCPP_INFO(get_logger(), "安定化: %s", stabSummary().c_str());
+    {
+      rm::DcmParams dp;
+      {
+        std::lock_guard<std::mutex> lk(param_mtx_);
+        dp = dcm_params_;
+      }
+      RCLCPP_INFO(get_logger(), "踏み出し補正: %s", dcmSummary(dp).c_str());
+    }
 
     publishState();
     RCLCPP_INFO(
@@ -520,8 +624,12 @@ private:
       const double now = nowSec();
       const double dt = 1.0 / loop_hz_;
 
-      // 1) 実測を読む -> 姿勢へ直す
-      for (int s = 0; s < rm::kNumSide; ++s) {bank_.states(s, st[s]);}
+      // 1) 実測を読む -> 姿勢へ直す（通番と時刻は推定 ξ の関節の速さに使う）
+      std::uint64_t read_seq[rm::kNumSide]{0, 0};
+      double read_stamp[rm::kNumSide]{0.0, 0.0};
+      for (int s = 0; s < rm::kNumSide; ++s) {
+        bank_.states(s, st[s], &read_seq[s], &read_stamp[s]);
+      }
       const rm::PoseCodec::Decoded meas = codec_.decode(st);
       for (int s = 0; s < rm::kNumSide; ++s) {
         if (!meas.side_read[s]) {continue;}
@@ -572,6 +680,32 @@ private:
       const rm::PoseCorrection & corr = stab_.update(dt, sin);
       checkImuAlive(att, imu_age);
 
+      // 3b) 推定 ξ と踏み出し補正。補正は**次の周期の**歩行計画へ渡す
+      //     (この周期の計画はもう回っている。1 周期遅れは推定器が e^{ω dt} で見込む)
+      {
+        rm::DcmParams dp;
+        {
+          std::lock_guard<std::mutex> lk(param_mtx_);
+          dp = dcm_params_;
+          dp.imu_timeout = gains_.imu_timeout;
+        }
+        dcm_.setParams(dp);
+        rm::DcmEstimator::Input din;
+        din.now = steadySec();
+        din.dt = dt;
+        din.walk = wo;
+        din.meas = meas.ok ? &meas.pose : nullptr;
+        for (int s = 0; s < rm::kNumSide; ++s) {
+          din.side_read[s] = meas.side_read[s];
+          din.seq[s] = read_seq[s];
+          din.stamp[s] = read_stamp[s];
+        }
+        din.att = att.valid ? &att : nullptr;
+        din.att_age = imu_age;
+        const rm::DcmEstimator::Output & dout = dcm_.update(din);
+        ctrl_.setWalkFeedback(dout.fb[0], dout.fb[1]);
+      }
+
       // 4) 目標姿勢 -> 生カウント -> バス
       int dropped = 0;
       double board_scale = 1.0;
@@ -591,6 +725,7 @@ private:
       if (++tick % js_div == 0) {publishTelemetry();}
       if (tick % stab_div == 0) {
         publishStab(now, att, imu_age, imu_rx_lag, sin.walk, dropped, ff, board_scale);
+        publishDcm(now, sin.walk);
       }
 
       std::this_thread::sleep_until(next);
@@ -667,6 +802,22 @@ private:
       }
     }
     imu_.configure(imu_opt_);
+
+    // 推定 ξ と踏み出し補正（dcm_estimator.hpp）。**gain の既定 0 = 今までと同じ純 FF。**
+    for (const DcmParam & d : kDcmParams) {
+      rcl_interfaces::msg::ParameterDescriptor desc;
+      desc.description = d.desc;
+      rcl_interfaces::msg::FloatingPointRange r;
+      r.from_value = d.lo;
+      r.to_value = d.hi;
+      r.step = 0.0;
+      desc.floating_point_range.push_back(r);
+      d.ref(dcm_params_) = declare_parameter<double>(d.name, d.ref(dcm_params_), desc);
+    }
+    rcl_interfaces::msg::ParameterDescriptor jv;
+    jv.description =
+      "推定 ξ の速さに、関節が動く分 (実測の差分。50Hz) も足すか。false = ジャイロの分だけ";
+    dcm_params_.joint_vel = declare_parameter<bool>("dcm.joint_vel", dcm_params_.joint_vel, jv);
   }
 
   static bool mountFromDeg(const std::vector<double> & v, rm::ImuOptions & o, std::string & err)
@@ -693,13 +844,15 @@ private:
     rm::StabGains g;
     rm::ImuOptions o;
     rm::LoadFfParams lf;
+    rm::DcmParams dp;
     {
       std::lock_guard<std::mutex> lk(param_mtx_);
       g = gains_;
       o = imu_opt_;
       lf = load_ff_;
+      dp = dcm_params_;
     }
-    bool touched = false;
+    bool touched = false, dcm_touched = false;
     for (const auto & p : ps) {
       const std::string & n = p.get_name();
       if (n == "stab.enable") {
@@ -715,6 +868,11 @@ private:
       if (n == "imu.accel_ff") {
         accel_ff_ = p.as_bool();
         touched = true;
+        continue;
+      }
+      if (n == "dcm.joint_vel") {
+        dp.joint_vel = p.as_bool();
+        dcm_touched = true;
         continue;
       }
       if (n == "imu.mount_rpy_deg") {
@@ -741,6 +899,18 @@ private:
         lf.*l.member = p.as_double();
         touched = true;
       }
+      for (const DcmParam & d : kDcmParams) {
+        if (n != d.name) {continue;}
+        d.ref(dp) = p.as_double();
+        dcm_touched = true;
+      }
+    }
+    if (dcm_touched) {
+      {
+        std::lock_guard<std::mutex> lk(param_mtx_);
+        dcm_params_ = dp;
+      }
+      RCLCPP_INFO(get_logger(), "踏み出し補正: %s", dcmSummary(dp).c_str());
     }
     if (!touched) {return res;}
     {
@@ -779,6 +949,21 @@ private:
       imu_topic_.c_str(), o.mount_rpy[0] * kR2D, o.mount_rpy[1] * kR2D, o.mount_rpy[2] * kR2D,
       o.tau_c, o.gyro_lpf_hz, accel_ff_.load() ? "あり" : "なし",
       loadFfText(lf).c_str());
+    return buf;
+  }
+
+  /// 踏み出し補正の一行（起動ログと param set の応答に出す）。
+  std::string dcmSummary(const rm::DcmParams & d) const
+  {
+    char buf[400];
+    std::snprintf(
+      buf, sizeof(buf),
+      "%s gain=(x %.2f, y %.2f) delay %.3fs LPF %.0fHz 速さの LPF %.0fHz 関節の速さ %s "
+      "上限 %.0fmm / %.2fm/s 重心 [%.0f, %.0f, %.0f]mm%s",
+      d.anyGain() ? "補正あり" : "推定だけ (gain 0。計画は純 FF のまま)",
+      d.gain[0], d.gain[1], d.delay, d.lpf_hz, d.vel_lpf_hz, d.joint_vel ? "あり" : "なし",
+      d.fb_max * 1000.0, d.fb_rate, d.com_offset[0], d.com_offset[1], d.com_offset[2],
+      walk_.isStatic() ? " ★静歩行の計画器は補正を使わない" : "");
     return buf;
   }
 
@@ -891,6 +1076,25 @@ private:
       w ? ctrl_.loadShareLast()[rm::kRight] : 0.0,
       w ? ctrl_.loadShareLast()[rm::kLeft] : 0.0};
     pub_stab_->publish(m);
+  }
+
+  /// /motion/dcm。並びは kDcmFields。
+  void publishDcm(double now, const rm::rwc::WalkOutputs * w)
+  {
+    const rm::DcmEstimator::Output & d = dcm_.output();
+    std_msgs::msg::Float64MultiArray m;
+    m.layout = dcm_layout_;
+    m.data = {
+      now, d.valid ? 1.0 : 0.0, d.active ? 1.0 : 0.0, d.w[rm::kRight], d.w[rm::kLeft],
+      d.com[0], d.com[1], d.vel[0], d.vel[1], d.vel_rot[0], d.vel_rot[1],
+      d.vel_joint[0], d.vel_joint[1], d.xi[0], d.xi[1], d.xi_ref[0], d.xi_ref[1],
+      d.err[0], d.err[1], d.fb[0], d.fb[1],
+      w ? w->xi[0] : 0.0, w ? w->xi[1] : 0.0, w ? w->com[0] : 0.0, w ? w->com[1] : 0.0,
+      w ? w->xi_shift[0] : 0.0, w ? w->xi_shift[1] : 0.0,
+      w ? static_cast<double>(static_cast<int>(w->state)) : -1.0,
+      w ? static_cast<double>(w->support) : 0.0,
+      w ? w->phase : 0.0};
+    pub_dcm_->publish(m);
   }
 
   void onEstop(const std_msgs::msg::Bool & m)
@@ -1106,15 +1310,17 @@ private:
   rm::ImuAttitude imu_;
   double imu_rx_ = 0.0;           //!< 最後に受けた時刻 [s]（steady）
   double imu_rx_lag_ = 0.0;       //!< 受信時刻 - header.stamp [s]
-  std::mutex param_mtx_;          //!< gains_ / imu_opt_ / load_ff_（パラメータの callback と control）
+  std::mutex param_mtx_;          //!< gains_ / imu_opt_ / load_ff_ / dcm_params_（パラメータの callback と control）
   rm::StabGains gains_;
   rm::ImuOptions imu_opt_;
   rm::LoadFfParams load_ff_;
   rm::Stabilizer stab_;           //!< control スレッドだけが触る
+  rm::DcmParams dcm_params_;      //!< 推定 ξ と踏み出し補正の設定（param_mtx_）
+  rm::DcmEstimator dcm_;          //!< control スレッドだけが触る
   std::atomic<bool> accel_ff_{true};
   double start_steady_ = 0.0;
   bool imu_seen_ = false, imu_warned_ = false;
-  std_msgs::msg::MultiArrayLayout stab_layout_;
+  std_msgs::msg::MultiArrayLayout stab_layout_, dcm_layout_;
 
   // --- 記録用のバッファ（control スレッドだけが触る）----------------------
   double theta_cmd_[rm::kNumSide][rk::kNumJoints]{};
@@ -1132,7 +1338,7 @@ private:
   rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr sub_walk_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr sub_motion_;
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr sub_imu_;
-  rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr pub_stab_;
+  rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr pub_stab_, pub_dcm_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr srv_zero_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_cb_;
 };

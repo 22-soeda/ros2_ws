@@ -6,6 +6,7 @@ docs/behavior_planning.pdf §6.2 の「行動の本体は behavior_core に置�
 ここへ観測を渡して結果を publish するだけで、判断は 1 つも持たない。
 """
 
+from .aim import aim_angles, best_aim, choose_arm, LEFT, RIGHT
 from .core import BehaviorCore
 from .keepalive import KeepAlive
 from .params import BehaviorParams, MatchParams, RobotParams, TuneParams
@@ -18,6 +19,7 @@ from .types import (APPROACH, Command, debug_array, DEBUG_ORDER, EDGE,
                     STATUS_OK, STATUS_RING_LOST, WAIT)
 
 __all__ = [
+    'LEFT', 'RIGHT', 'aim_angles', 'best_aim', 'choose_arm',
     'APPROACH', 'BehaviorCore', 'BehaviorParams', 'Command', 'DEBUG_ORDER',
     'EDGE', 'ENGAGE', 'FallenDetector', 'KIND_HUMAN', 'KIND_ROBOT_FALLEN',
     'KIND_ROBOT_STANDING', 'KIND_UNKNOWN', 'KeepAlive', 'MatchParams',

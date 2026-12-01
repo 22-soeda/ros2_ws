@@ -93,8 +93,10 @@
     # (static_gait_yaml パラメータで差し替えられる)。
     walk_enable: true
 
+    # /cmd_walk の linear.x / y は 1 歩の歩幅 [m/歩] (2026-09-26 から。それまでは速度 [m/s])。
+    # 上限と変化の速さは gait.yaml / static_gait.yaml の step_max / step_rate。
     # 足踏みはパラメータではなく /cmd_walk の linear.z (> 0.5) で受ける。teleop の R2 を
-    # 押している間だけ載る (roboone_teleop の buttons.march)。速度と同じ 1 本の指令なので、
+    # 押している間だけ載る (roboone_teleop の buttons.march)。歩幅と同じ 1 本の指令なので、
     # コントローラが切れれば cmd_timeout で足踏みも一緒に止まる。2026-09-20 に一度
     # `march` パラメータで持ったが、入れっぱなしになるうえデッドマンと無関係に踏み出す
     # のでやめた。
@@ -228,6 +230,43 @@
                             #   なり、直したい押し込みを自分で作ってしまう。
                             # 静歩行は重心移動 4.4s の間に連続に動くので、ここは効かない
                             # （sink 8mm でも 1.8mm/s しか要らない）
+
+    # --- 推定 ξ と踏み出し補正 --------------------------------------------------
+    # 中身は include/roboone_motion/dcm_estimator.hpp (設計は docs/imu_biped_walking.pdf
+    # §1.2・§4.5)。実測の関節角 (FK) と IMU の傾き・角速度から、支持足を基準にした重心と
+    # ξ = x + ẋ/ω を推定し、計画の ξ とのずれを動歩行の着地点へ足す (walk_core の xi_fb)。
+    # **gain の既定は 0 = 推定して /motion/dcm に出すだけで、計画は今までと同じ純 FF。**
+    # 実行中に変えられる:
+    #
+    #   ros2 param set /motion dcm.gain_y 0.3
+    #
+    # 入れる順番 (docs/imu_biped_walking.pdf §4.8 の 8。先に足首の安定化 stab.* を決めておく):
+    #   1) gain 0 のまま歩かせ、/motion/dcm の xi_x/xi_y (推定) と ref_x/ref_y (delay だけ
+    #      遅らせた計画) が重なるかを見る。まずは機体を手で傾けて、傾けた向きに xi が動くか
+    #      (トルクなしで見られる: roboone_bringup の roboone.launch.py allow_torque:=false で上げ、
+    #       Options 長押しで HOLD に入れる。推定は HOLD / WALK の間だけ回り、IMU も要る)
+    #   2) 重ならない分のうち、毎歩同じ形で出る遅れは delay、胴体の傾きに比例して出る分は
+    #      com_offset_z で合わせる。err_x/err_y が「押したときだけ」出る状態にする
+    #   3) gain_y を 0 から少しずつ (横から先。文書 §4.5)。次に gain_x
+    # ★受けられる押しは小さい。着地点のずらしの上限 (gait.yaml の step_clamp_*) を 1 歩の
+    #   伸び e^{ω(Td+Ts)} (今 約 11 倍) で割ったくらい (ξ で数 mm) で、それを超えると
+    #   着地点がクランプに当たって計画ごと発散する (実機なら倒れる)。
+    #   理想化した押し試験: roboone_walk_ref/test/test_walk_core.py の test_push_*。
+    dcm:
+      gain_x: 0.0           # 前後の踏み出し補正のゲイン。1 で文書 §4.5 の式どおり。0 = 計画へ渡さない
+      gain_y: 0.0           # 左右の踏み出し補正のゲイン
+      delay: 0.08           # [s] 実機が計画から遅れて付いてくる時間 τ。遅らせた計画の ξ と比べる。
+                            # 2026-09-18 の bag で関節ごとに 45〜140ms (膝だけ速い)。実機で取り直す
+      lpf_hz: 10.0          # [Hz] ずれの LPF
+      vel_lpf_hz: 10.0      # [Hz] 関節の差分 (50Hz の読み出し) で出す速さの LPF
+      joint_vel: true       # 関節が動く分の速さも足す (false = ジャイロの分だけ)
+      fb_max: 0.03          # [m] 計画へ渡す補正の上限 (1 軸)
+      fb_rate: 0.2          # [m/s] 計画へ渡す補正の変化の速さの上限 (着地点を跳ばさない)
+      com_offset_x: 0.0     # [mm] 骨盤原点から見た重心 (Σ_U)。計画は骨盤 = 重心なので既定 0
+      com_offset_y: 0.0
+      com_offset_z: 0.0     # 上 +。胴体が傾いたときに重心が動く量に効く
+      meas_timeout: 0.1     # [s] 実測 (サーボの読み出し) がこれより古ければ推定しない
+    # IMU の古さの上限は stab.imu_timeout を共用する。
 
     # --- 開発用 -----------------------------------------------------------
     # true にするとバスを開かない。config と IK の通し確認だけしたいときに使う。

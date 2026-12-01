@@ -9,7 +9,8 @@
 //        -> SHIFT -> ... -> 指令ゼロ: 足を揃える -> STOP (重心を中点へ) -> IDLE
 //
 // 出力は walk_core と同じ WalkOutputs。状態は State::SHIFT / SWING / STOP / IDLE / ESTOP。
-// walk_core と同じく、時計も乱数も持たず update(vx, vy, dt) の入力列だけで決まる。
+// walk_core と同じく、時計も乱数も持たず update(sx, sy, dt) の入力列だけで決まる
+// (sx, sy は歩幅 [m/歩])。
 #ifndef ROBOONE_WALK_CORE__STATIC_WALK_ENGINE_HPP_
 #define ROBOONE_WALK_CORE__STATIC_WALK_ENGINE_HPP_
 
@@ -49,13 +50,12 @@ struct StaticGaitParams
   double swing_height = 0.025;     // [m]
   double td_overdrive = 0.004;     // [m]
   double td_speed_max = 0.20;      // [m/s]
-  // --- 指令の解釈 -------------------------------------------------------
-  double stride_time = 0.60;       // [s]   歩幅 = v·stride_time
-  double v_max[2] = {0.10, 0.04};  // [m/s]
-  double a_max[2] = {0.06, 0.03};  // [m/s^2]
+  // --- 指令の整形 (指令は歩幅 [m/歩]。動歩行と同じ) -----------------------
+  double step_max[2] = {0.06, 0.024};   // [m]
+  double step_rate[2] = {0.036, 0.018}; // [m/s] 歩幅の変化の速さ
   // --- 閾値 -------------------------------------------------------------
-  double v_start_eps = 0.005;      // [m/s]
-  double v_stop_eps = 0.010;       // [m/s]
+  double step_start_eps = 0.003;   // [m]
+  double step_stop_eps = 0.006;    // [m]
   double loop_hz = 200.0;          // [Hz]
 
   double omega() const { return std::sqrt(gravity / z_c); }
@@ -67,7 +67,7 @@ struct StaticGaitField
 {
   const char * name;
   double * ptr;
-  int n;            //!< 要素数 (v_max / a_max は 2)
+  int n;            //!< 要素数 (step_max / step_rate は 2)
 };
 
 inline std::vector<StaticGaitField> staticGaitFields(StaticGaitParams & p)
@@ -79,8 +79,8 @@ inline std::vector<StaticGaitField> staticGaitFields(StaticGaitParams & p)
     {"com_offset_y", &p.com_offset_y, 1},
     {"t_swing", &p.t_swing, 1}, {"swing_height", &p.swing_height, 1},
     {"td_overdrive", &p.td_overdrive, 1}, {"td_speed_max", &p.td_speed_max, 1},
-    {"stride_time", &p.stride_time, 1}, {"v_max", p.v_max, 2}, {"a_max", p.a_max, 2},
-    {"v_start_eps", &p.v_start_eps, 1}, {"v_stop_eps", &p.v_stop_eps, 1},
+    {"step_max", p.step_max, 2}, {"step_rate", p.step_rate, 2},
+    {"step_start_eps", &p.step_start_eps, 1}, {"step_stop_eps", &p.step_stop_eps, 1},
     {"loop_hz", &p.loop_hz, 1},
   };
 }
@@ -170,8 +170,8 @@ inline StaticGaitCheck checkStaticGait(const StaticGaitParams & p)
   r.z_end = z;
 
   const double w = p.foot_spacing;
-  r.stride_max[0] = p.v_max[0] * p.stride_time;
-  r.stride_max[1] = p.v_max[1] * p.stride_time;
+  r.stride_max[0] = p.step_max[0];
+  r.stride_max[1] = p.step_max[1];
   const double d_fwd = std::hypot(r.stride_max[0], w + 2.0 * p.com_offset_y);
   r.t_shift_start = staticShiftTime(p, std::abs(w / 2.0 + p.com_offset_y));
   r.t_shift_step = staticShiftTime(p, w + 2.0 * p.com_offset_y);
@@ -195,8 +195,8 @@ inline StaticGaitCheck checkStaticGait(const StaticGaitParams & p)
       p.com_offset_y * 1000.0, p.sole_width * 500.0);
     r.errors.emplace_back(buf);
   }
-  if (p.zmp_tol <= 0.0 || p.t_swing <= 0.0 || p.stride_time <= 0.0) {
-    r.errors.emplace_back("zmp_tol / t_swing / stride_time は正の値にすること");
+  if (p.zmp_tol <= 0.0 || p.t_swing <= 0.0) {
+    r.errors.emplace_back("zmp_tol / t_swing は正の値にすること");
   }
   if (p.foot_spacing <= p.sole_width) {
     std::snprintf(
@@ -284,7 +284,7 @@ public:
     t_ = 0.0;
     state_ = State::IDLE;
     step_idx_ = 0;
-    v_ = {0.0, 0.0};
+    step_ = {0.0, 0.0};
     foot_left_ = {0.0, +w2};
     foot_right_ = {0.0, -w2};
     sup_ = LEFT;
@@ -297,10 +297,11 @@ public:
     steps_.clear();
   }
 
-  WalkOutputs update(double vx_cmd, double vy_cmd, double dt, bool estop = false)
+  /// 1 周期進める。sx_cmd, sy_cmd は歩幅 [m/歩] (前 +x / 左 +y)。
+  WalkOutputs update(double sx_cmd, double sy_cmd, double dt, bool estop = false)
   {
     t_ += dt;
-    shape_cmd(vx_cmd, vy_cmd, dt);
+    shape_cmd(sx_cmd, sy_cmd, dt);
     if (estop) {state_ = State::ESTOP;}
     switch (state_) {
       case State::IDLE: tick_idle(); break;
@@ -316,14 +317,14 @@ public:
 
   /// 歩き出し・歩き続けのしきい値だけを差し替える（足踏みの包み用）。
   /// **幾何には一切触らない**ので、入れ切りしても軌道は跳ばない。負の値を入れると
-  /// 「指令がどれだけ小さくても歩き続ける」= その場で歩を踏み続ける（歩幅は v·T の
+  /// 「指令がどれだけ小さくても歩き続ける」= その場で歩を踏み続ける（歩幅は指令の
   /// ままなので指令 0 で 0）。Python 版と JS 版は同じことを self.p / this.p の
   /// 差し替えでやっている（roboone_viz/record.py の MarchWalkEngine、
   /// template.html の MarchWalkEngineJS）。使うのは roboone_motion の WalkPlanner。
   void setStartStopEps(double start_eps, double stop_eps)
   {
-    p_.v_start_eps = start_eps;
-    p_.v_stop_eps = stop_eps;
+    p_.step_start_eps = start_eps;
+    p_.step_stop_eps = stop_eps;
   }
   const std::vector<StepRecord> & steps() const { return steps_; }
 
@@ -336,7 +337,7 @@ private:
             (foot_left_[1] + foot_right_[1]) / 2.0};
   }
 
-  bool moving(double eps) const { return std::hypot(v_[0], v_[1]) >= eps; }
+  bool moving(double eps) const { return std::hypot(step_[0], step_[1]) >= eps; }
 
   bool feet_aligned() const
   {
@@ -350,19 +351,20 @@ private:
     return {f[0], f[1] + sup_ * p_.com_offset_y};
   }
 
-  // walk_core の shape_cmd と同じ (飽和・楕円・a_max)
-  void shape_cmd(double vx, double vy, double dt)
+  // walk_core の shape_cmd と同じ (飽和・楕円・step_rate)
+  void shape_cmd(double sx, double sy, double dt)
   {
-    vx = detail::clamp(vx, -p_.v_max[0], p_.v_max[0]);
-    vy = detail::clamp(vy, -p_.v_max[1], p_.v_max[1]);
-    const double s = std::hypot(vx / p_.v_max[0], vy / p_.v_max[1]);
+    sx = detail::clamp(sx, -p_.step_max[0], p_.step_max[0]);
+    sy = detail::clamp(sy, -p_.step_max[1], p_.step_max[1]);
+    const double s = std::hypot(sx / p_.step_max[0], sy / p_.step_max[1]);
     if (s > 1.0) {
-      vx /= s;
-      vy /= s;
+      sx /= s;
+      sy /= s;
     }
-    const double vin[2] = {vx, vy};
+    const double in[2] = {sx, sy};
     for (int k = 0; k < 2; ++k) {
-      v_[k] += detail::clamp(vin[k] - v_[k], -p_.a_max[k] * dt, p_.a_max[k] * dt);
+      step_[k] += detail::clamp(
+        in[k] - step_[k], -p_.step_rate[k] * dt, p_.step_rate[k] * dt);
     }
   }
 
@@ -371,11 +373,11 @@ private:
     com_ = midpoint();
     comv_ = coma_ = {0.0, 0.0};
     phase_ = 0.0;
-    if (moving(p_.v_start_eps)) {
+    if (moving(p_.step_start_eps)) {
       // 横移動は進行方向側の足から踏み出す (walk_core と同じ)
-      const double vy = v_[1];
-      if (std::abs(vy) > 1e-6) {
-        sup_ = vy > 0 ? RIGHT : LEFT;
+      const double sy = step_[1];
+      if (std::abs(sy) > 1e-6) {
+        sup_ = sy > 0 ? RIGHT : LEFT;
       } else {
         sup_ = LEFT;
       }
@@ -414,7 +416,7 @@ private:
     if (state_ == State::STOP) {
       state_ = State::IDLE;
       phase_ = 0.0;
-    } else if (!moving(p_.v_stop_eps) && feet_aligned()) {
+    } else if (!moving(p_.step_stop_eps) && feet_aligned()) {
       // 足が揃ったまま指令が消えた: 振り出さずに中点へ戻る
       start_shift(midpoint(), State::STOP);
     } else {
@@ -434,10 +436,10 @@ private:
     swing_r0_ = foot(swing);
     swing_z_ = 0.0;
     const Vec2 ps = foot(sup_);
-    if (moving(p_.v_stop_eps)) {
+    if (moving(p_.step_stop_eps)) {
       mode_ = "walk";
-      p_land_ = {ps[0] + v_[0] * p_.stride_time,
-                 ps[1] + swing * p_.foot_spacing + v_[1] * p_.stride_time};
+      p_land_ = {ps[0] + step_[0],
+                 ps[1] + swing * p_.foot_spacing + step_[1]};
     } else {
       mode_ = "stop";     // 支持足の真横に揃える
       p_land_ = {ps[0], ps[1] + swing * p_.foot_spacing};
@@ -447,7 +449,7 @@ private:
     r.t_start = t_;
     r.support = sup_;
     r.mode = mode_;
-    r.v = v_;
+    r.step = step_;
     r.p_support = ps;
     r.p_nom = p_land_;
     r.p_land = p_land_;
@@ -470,7 +472,7 @@ private:
     f = p_land_;
     swing_z_ = 0.0;
     steps_.back().t_end = t_;
-    if (mode_ == "stop" || (!moving(p_.v_stop_eps) && feet_aligned())) {
+    if (mode_ == "stop" || (!moving(p_.step_stop_eps) && feet_aligned())) {
       // 足が揃った: 重心を中点へ戻して止まる
       start_shift(midpoint(), State::STOP);
     } else {
@@ -491,7 +493,7 @@ private:
     o.step_idx = step_idx_;
     o.phase = phase_;
     o.support = swinging ? sup_ : 0;
-    o.v = v_;
+    o.step = step_;
     for (int k = 0; k < 2; ++k) {
       o.xi[k] = com_[k] + comv_[k] / w;
       o.zmp[k] = com_[k] - coma_[k] / (w * w);
@@ -515,7 +517,7 @@ private:
   double t_ = 0.0;
   State state_ = State::IDLE;
   int step_idx_ = 0;
-  Vec2 v_{0.0, 0.0};
+  Vec2 step_{0.0, 0.0};            //!< 整形後の歩幅指令 [m/歩]
   Vec2 foot_left_{0.0, 0.0};
   Vec2 foot_right_{0.0, 0.0};
   int sup_ = LEFT;

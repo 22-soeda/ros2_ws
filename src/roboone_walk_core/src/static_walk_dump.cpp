@@ -2,10 +2,10 @@
 // (tools/compare_walk_engines.py --engine static) に使う。
 //
 // 使い方:
-//   static_walk_dump <vx> <vy> [t_walk=9.5] [t_end=20.0] [dt=0.005] [key=value ...]
+//   static_walk_dump <sx> <sy> [t_walk=9.5] [t_end=20.0] [dt=0.005] [key=value ...]
 //   static_walk_dump --params          # 既定値を key=value で出す (params.py との照合用)
-// 指令プロファイルは 0.5 <= t < t_walk の間 (vx, vy)、それ以外 0。
-// key=value は StaticGaitParams の上書き (v_max / a_max は "v_max=0.1,0.04")。
+// 指令 (歩幅 [m/歩]) のプロファイルは 0.5 <= t < t_walk の間 (sx, sy)、それ以外 0。
+// key=value は StaticGaitParams の上書き (step_max / step_rate は "step_max=0.06,0.024")。
 // 列は walk_dump と同じ。数値は %.17g (往復可能な精度) で出す。
 
 #include <cstdio>
@@ -51,12 +51,12 @@ int main(int argc, char ** argv)
   }
   if (argc < 3) {
     std::fprintf(
-      stderr, "usage: %s <vx> <vy> [t_walk=9.5] [t_end=20.0] [dt=0.005] [key=value ...]\n"
+      stderr, "usage: %s <sx> <sy> [t_walk=9.5] [t_end=20.0] [dt=0.005] [key=value ...]\n"
       "       %s --params\n", argv[0], argv[0]);
     return 2;
   }
-  const double vx = std::atof(argv[1]);
-  const double vy = std::atof(argv[2]);
+  const double sx = std::atof(argv[1]);
+  const double sy = std::atof(argv[2]);
   const double t_walk = argc > 3 ? std::atof(argv[3]) : 9.5;
   const double t_end = argc > 4 ? std::atof(argv[4]) : 20.0;
   const double dt = argc > 5 ? std::atof(argv[5]) : 0.005;
@@ -69,15 +69,15 @@ int main(int argc, char ** argv)
 
   StaticWalkEngine eng{p};
   const int n = static_cast<int>(t_end / dt + 0.5);
-  std::printf("t,st,ph,sup,vx,vy,xix,xiy,comx,comy,zx,zy,lfx,lfy,lfz,rfx,rfy,rfz\n");
+  std::printf("t,st,ph,sup,sx,sy,xix,xiy,comx,comy,zx,zy,lfx,lfy,lfz,rfx,rfy,rfz\n");
   for (int i = 0; i < n; ++i) {
     const double t = i * dt;
     const bool on = (t >= 0.5 && t < t_walk);
-    const WalkOutputs o = eng.update(on ? vx : 0.0, on ? vy : 0.0, dt);
+    const WalkOutputs o = eng.update(on ? sx : 0.0, on ? sy : 0.0, dt);
     std::printf(
       "%.17g,%d,%.17g,%d,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,"
       "%.17g,%.17g,%.17g,%.17g,%.17g,%.17g\n",
-      o.t, static_cast<int>(o.state), o.phase, o.support, o.v[0], o.v[1],
+      o.t, static_cast<int>(o.state), o.phase, o.support, o.step[0], o.step[1],
       o.xi[0], o.xi[1], o.com[0], o.com[1], o.zmp[0], o.zmp[1],
       o.left_foot[0], o.left_foot[1], o.left_foot[2],
       o.right_foot[0], o.right_foot[1], o.right_foot[2]);

@@ -6,8 +6,8 @@
     python3 src/roboone_viz/roboone_viz/gen_walk_viz.py \
         --out ~/walk_viz/walk_viz.html
 
-    # 任意の指令でシナリオを 1 本追加
-    python3 .../gen_walk_viz.py --vx 0.12 --vy -0.04 --out ...
+    # 任意の歩幅 [m/歩] でシナリオを 1 本追加
+    python3 .../gen_walk_viz.py --sx 0.03 --sy -0.01 --out ...
 
     # 生成してそのまま配信 (ssh 先の PC のブラウザで見る)
     python3 .../gen_walk_viz.py --serve 8100
@@ -122,8 +122,8 @@ def main(argv=None):
                     help='出力 HTML パス (既定: ~/walk_viz/walk_viz.html)')
     ap.add_argument('--gait', default=None,
                     help='gait.yaml のパス (省略時は roboone_walk_ref の config/gait.yaml)')
-    ap.add_argument('--vx', type=float, default=None, help='追加シナリオの vx [m/s]')
-    ap.add_argument('--vy', type=float, default=None, help='追加シナリオの vy [m/s]')
+    ap.add_argument('--sx', type=float, default=None, help='追加シナリオの前後の歩幅 [m/歩]')
+    ap.add_argument('--sy', type=float, default=None, help='追加シナリオの左右の歩幅 [m/歩]')
     ap.add_argument('--duration', type=float, default=8.0, help='追加シナリオの長さ [s]')
     ap.add_argument('--serve', type=int, default=None, metavar='PORT',
                     help='生成後にそのディレクトリを HTTP 配信する')
@@ -154,15 +154,15 @@ def main(argv=None):
             setattr(sparams, key, val)
 
     extra = None
-    if args.vx is not None or args.vy is not None:
-        vx = args.vx or 0.0
-        vy = args.vy or 0.0
+    if args.sx is not None or args.sy is not None:
+        sx = args.sx or 0.0
+        sy = args.sy or 0.0
         walk_end = max(1.0, args.duration - 3.5)
         extra = Scenario(
-            'custom', f'カスタム ({vx:+.2f}, {vy:+.2f})',
-            f'vx={vx:+.2f}, vy={vy:+.2f} m/s を {walk_end - 0.5:.1f} s → 停止',
+            'custom', f'カスタム ({sx * 1000:+.0f}, {sy * 1000:+.0f}) mm',
+            f'歩幅 ({sx * 1000:+.0f}, {sy * 1000:+.0f}) mm を {walk_end - 0.5:.1f} s → 停止',
             args.duration,
-            lambda t: (vx, vy) if 0.5 <= t < walk_end else (0.0, 0.0))
+            lambda t: (sx, sy) if 0.5 <= t < walk_end else (0.0, 0.0))
 
     reach = None if args.no_reach else LegReach.find()
     if reach is None and not args.no_reach:

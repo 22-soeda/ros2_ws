@@ -15,7 +15,7 @@ walk_core (DCM・純フィードフォワード) は ZMP を 1 歩のあいだ�
     (SHIFT と SWING を繰り返す)
     STOP   足が揃ったあと、重心を両足の中点へ戻して IDLE へ
 
-止まり方: 歩の境界で指令が v_stop_eps 未満なら、足が揃っていればそのまま STOP、
+止まり方: 歩の境界で指令が step_stop_eps 未満なら、足が揃っていればそのまま STOP、
 揃っていなければ支持足の真横へ揃える 1 歩 (mode='stop') を踏んでから STOP。
 STOP の途中で指令が戻っても、IDLE まで戻り切ってから歩き直す。
 
@@ -24,9 +24,9 @@ STOP の途中で指令が戻っても、IDLE まで戻り切ってから歩き�
 
     5 次多項式の加速度の最大 = (10/√3) D / τ²  <=  ω² zmp_tol
 
-歩幅は v·stride_time で、**振り出しの開始時に固定**する (遊脚中に指令が変わっても
-着地点は動かさない)。純 FF の発散が無いので、walk_core の着地点クランプも DCM 補正も
-持たない。指令の整形 (飽和・楕円・a_max) は walk_core と同じ。
+指令は歩幅 [m/歩] (walk_core と同じ)。歩幅は**振り出しの開始時に固定**する (遊脚中に
+指令が変わっても着地点は動かさない)。純 FF の発散が無いので、walk_core の着地点クランプも
+DCM 補正も持たない。指令の整形 (飽和・楕円・step_rate) は walk_core と同じ。
 
 出力は walk_core の WalkOutputs をそのまま使う。motion ノードの下流 (IK・安定化・
 /motion/stab) は同じ形で読める。
@@ -115,7 +115,7 @@ def check_static_gait(p: StaticGaitParams) -> dict:
     r['z_end'] = z
 
     w = p.foot_spacing
-    stride = (p.v_max[0] * p.stride_time, p.v_max[1] * p.stride_time)
+    stride = tuple(p.step_max)
     # 定常歩行の重心移動は「支持足の上 -> 次の支持足の上」。前後に歩幅、横に W ± 2·offset
     d_fwd = math.hypot(stride[0], w + 2.0 * p.com_offset_y)
     r['t_shift_start'] = shift_time(p, abs(w / 2.0 + p.com_offset_y))
@@ -135,8 +135,8 @@ def check_static_gait(p: StaticGaitParams) -> dict:
         err.append(
             f'com_offset_y {p.com_offset_y * 1000:.1f}mm では片足支持の重心が足裏の縁'
             f' (半幅 {p.sole_width * 500:.1f}mm) から zmp_tol 以内に出る')
-    if p.zmp_tol <= 0.0 or p.t_swing <= 0.0 or p.stride_time <= 0.0:
-        err.append('zmp_tol / t_swing / stride_time は正の値にすること')
+    if p.zmp_tol <= 0.0 or p.t_swing <= 0.0:
+        err.append('zmp_tol / t_swing は正の値にすること')
     if p.foot_spacing <= p.sole_width:
         err.append(f'足間隔 {w * 1000:.0f}mm が足裏の幅 {p.sole_width * 1000:.0f}mm 以下 (足が重なる)')
     r['errors'] = err
@@ -198,7 +198,7 @@ def support_margin(out: WalkOutputs, p: StaticGaitParams, point=None) -> float:
 
 
 class StaticWalkEngine:
-    """update(vx, vy, dt) を 200 Hz で回す静歩行の計画器。"""
+    """update(sx, sy, dt) を 200 Hz で回す静歩行の計画器。sx, sy は歩幅 [m/歩]。"""
 
     def __init__(self, params: Optional[StaticGaitParams] = None):
         self.p = params or StaticGaitParams()
@@ -210,7 +210,7 @@ class StaticWalkEngine:
         self.t = 0.0
         self.state = IDLE
         self.step_idx = 0
-        self.v = [0.0, 0.0]
+        self.step = [0.0, 0.0]            # 整形後の歩幅指令 [m/歩]
         self.foot = {LEFT: [0.0, +w2], RIGHT: [0.0, -w2]}
         self.sup = LEFT
         self.com = [0.0, 0.0]
@@ -234,7 +234,7 @@ class StaticWalkEngine:
 
     def _moving(self, eps):
         """整形後の指令が eps 以上か。viz の足踏みの包みがここを差し替える。"""
-        return math.hypot(self.v[0], self.v[1]) >= eps
+        return math.hypot(self.step[0], self.step[1]) >= eps
 
     def _feet_aligned(self):
         a, b = self.foot[LEFT], self.foot[RIGHT]
@@ -246,23 +246,24 @@ class StaticWalkEngine:
         f = self.foot[self.sup]
         return [f[0], f[1] + self.sup * self.p.com_offset_y]
 
-    def _shape_cmd(self, vx, vy, dt):
-        """walk_core の _shape_cmd と同じ (飽和・楕円・a_max)。"""
+    def _shape_cmd(self, sx, sy, dt):
+        """walk_core の _shape_cmd と同じ (飽和・楕円・step_rate)。"""
         p = self.p
-        vx = _clamp(vx, -p.v_max[0], p.v_max[0])
-        vy = _clamp(vy, -p.v_max[1], p.v_max[1])
-        s = math.hypot(vx / p.v_max[0], vy / p.v_max[1])
+        sx = _clamp(sx, -p.step_max[0], p.step_max[0])
+        sy = _clamp(sy, -p.step_max[1], p.step_max[1])
+        s = math.hypot(sx / p.step_max[0], sy / p.step_max[1])
         if s > 1.0:
-            vx /= s
-            vy /= s
-        for k, (v_in, a) in enumerate(zip((vx, vy), p.a_max)):
-            self.v[k] += _clamp(v_in - self.v[k], -a * dt, a * dt)
+            sx /= s
+            sy /= s
+        for k, (s_in, r) in enumerate(zip((sx, sy), p.step_rate)):
+            self.step[k] += _clamp(s_in - self.step[k], -r * dt, r * dt)
 
     # ------------------------------------------------------------------ 1 周期
-    def update(self, vx_cmd: float, vy_cmd: float, dt: float,
+    def update(self, sx_cmd: float, sy_cmd: float, dt: float,
                estop: bool = False) -> WalkOutputs:
+        """1 周期進める。sx_cmd, sy_cmd は歩幅 [m/歩] (前 +x / 左 +y)。"""
         self.t += dt
-        self._shape_cmd(vx_cmd, vy_cmd, dt)
+        self._shape_cmd(sx_cmd, sy_cmd, dt)
         if estop:
             self.state = ESTOP
         if self.state == ESTOP:
@@ -280,11 +281,11 @@ class StaticWalkEngine:
         self.comv = [0.0, 0.0]
         self.coma = [0.0, 0.0]
         self.phase = 0.0
-        if self._moving(self.p.v_start_eps):
+        if self._moving(self.p.step_start_eps):
             # 横移動は進行方向側の足から踏み出す (walk_core と同じ)
-            vy = self.v[1]
-            if abs(vy) > 1e-6:
-                self.sup = RIGHT if vy > 0 else LEFT
+            sy = self.step[1]
+            if abs(sy) > 1e-6:
+                self.sup = RIGHT if sy > 0 else LEFT
             else:
                 self.sup = LEFT
             self._start_shift(self._over_support(), SHIFT)
@@ -317,7 +318,7 @@ class StaticWalkEngine:
         if self.state == STOP:
             self.state = IDLE
             self.phase = 0.0
-        elif not self._moving(self.p.v_stop_eps) and self._feet_aligned():
+        elif not self._moving(self.p.step_stop_eps) and self._feet_aligned():
             # 足が揃ったまま指令が消えた: 振り出さずに中点へ戻る
             self._start_shift(self._midpoint(), STOP)
         else:
@@ -335,16 +336,16 @@ class StaticWalkEngine:
         self.swing_r0 = list(self.foot[swing])
         self.swing_z = 0.0
         ps = self.foot[self.sup]
-        if self._moving(p.v_stop_eps):
+        if self._moving(p.step_stop_eps):
             self.mode = 'walk'
-            self.p_land = [ps[0] + self.v[0] * p.stride_time,
-                           ps[1] + swing * p.foot_spacing + self.v[1] * p.stride_time]
+            self.p_land = [ps[0] + self.step[0],
+                           ps[1] + swing * p.foot_spacing + self.step[1]]
         else:
             self.mode = 'stop'     # 支持足の真横に揃える
             self.p_land = [ps[0], ps[1] + swing * p.foot_spacing]
         self.steps.append(StepRecord(
             step_idx=self.step_idx, t_start=self.t, support=self.sup,
-            mode=self.mode, v=tuple(self.v), p_support=tuple(ps),
+            mode=self.mode, step=tuple(self.step), p_support=tuple(ps),
             p_nom=tuple(self.p_land), p_land=tuple(self.p_land)))
 
     def _tick_swing(self, dt):
@@ -365,7 +366,7 @@ class StaticWalkEngine:
         self.steps[-1].t_end = self.t
         self.p_land = None
         if self.mode == 'stop' or (
-                not self._moving(self.p.v_stop_eps) and self._feet_aligned()):
+                not self._moving(self.p.step_stop_eps) and self._feet_aligned()):
             # 足が揃った: 重心を中点へ戻して止まる
             self._start_shift(self._midpoint(), STOP)
         else:
@@ -383,7 +384,7 @@ class StaticWalkEngine:
         return WalkOutputs(
             t=self.t, state=self.state, step_idx=self.step_idx, phase=self.phase,
             support=self.sup if swinging else 0,
-            v=tuple(self.v), xi=xi, com=tuple(self.com), zmp=zmp,
+            step=tuple(self.step), xi=xi, com=tuple(self.com), zmp=zmp,
             left_foot=(lf[0], lf[1], self.swing_z if swinging and swing == LEFT else 0.0),
             right_foot=(rf[0], rf[1], self.swing_z if swinging and swing == RIGHT else 0.0),
             pelvis=(self.com[0], self.com[1], self.p.z_c),

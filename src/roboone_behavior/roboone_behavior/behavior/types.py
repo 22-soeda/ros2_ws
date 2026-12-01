@@ -121,6 +121,9 @@ DEBUG_ORDER = (
     'x_r', 'y_r', 'psi', 's',
     'state_id', 't_in_state', 't_since_obs', 't_since_move',
     'vx', 'vy', 'wz', 'edge_scale',
+    # 2026-09-26 狙い (aim.py)。aim_psi = 直近に出した腰の角度 [rad]、
+    # aim_side = 突いた腕 (-1 右 / +1 左)、blank = 観測を捨てている周期なら 1
+    'aim_psi', 'aim_side', 'blank',
 )
 
 

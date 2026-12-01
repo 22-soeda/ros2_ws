@@ -205,7 +205,7 @@ details.params .grid span:nth-child(odd) { color: var(--ink-2); }
       <div class="stepwrap">
         <table class="steps">
           <thead><tr>
-            <th>#</th><th>モード</th><th>支持</th><th>v [m/s]</th>
+            <th>#</th><th>モード</th><th>支持</th><th>歩幅 [m]</th>
             <th>b [mm]</th><th>着地点 [m]</th><th></th>
           </tr></thead>
           <tbody id="stepBody"></tbody>
@@ -234,19 +234,19 @@ const DATA = /*__WALK_DATA__*/null;
 // 足踏み (その場で歩を続ける) の試作。**可視化専用**で、walkcore.js (3 実装照合の対象) にも
 // 実機の歩行エンジンにも入っていない。record.py の MarchWalkEngine と同じ作りで、
 // march の間だけ歩き出し・歩き続けのしきい値を無効にしたパラメータで回す。
-// 速度指令は通常どおり a_max で整形されるので、踏み出し量はなめらかに 0 へ落ちる。
+// 歩幅の指令は通常どおり step_rate で整形されるので、踏み出し量はなめらかに 0 へ落ちる。
 class MarchWalkEngineJS extends WalkEngineJS {
   constructor(params) {
     super(params);
     this.march = false;
     this.pBase = this.p;
-    this.pMarch = Object.assign({}, this.p, { v_start_eps: -1.0, v_stop_eps: -1.0 });
+    this.pMarch = Object.assign({}, this.p, { step_start_eps: -1.0, step_stop_eps: -1.0 });
   }
 
-  update(vx, vy, dt, estop) {
+  update(sx, sy, dt, estop) {
     this.p = this.march ? this.pMarch : this.pBase;
     try {
-      return super.update(vx, vy, dt, estop);
+      return super.update(sx, sy, dt, estop);
     } finally {
       this.p = this.pBase;
     }
@@ -304,7 +304,7 @@ const LIVE_KEEP = 1200;       // 記録バッファ 12 s ぶん
 
 function makeLive() {
   const cols = {};
-  for (const k of ['t','st','ph','sup','stop','lock','cx','cy','vx','vy',
+  for (const k of ['t','st','ph','sup','stop','lock','cx','cy','sx','sy',
                    'xix','xiy','comx','comy','zx','zy',
                    'lfx','lfy','lfz','rfx','rfy','rfz',
                    'pnx','pny','plx','ply','bx','by','xex','xey','mf','sm']) cols[k] = [];
@@ -329,16 +329,21 @@ function makeLive() {
   };
 }
 
+// 計画器ごとの歩幅の上限 [m/歩]。動歩行 gait.yaml / 静歩行 static_gait.yaml の step_max
+function stepMaxOf(planner) {
+  return (planner === 'static' ? DATA.static.params : DATA.params).step_max;
+}
+
 function liveKeyCmd() {
-  // キー操縦: 押している間だけ最大速度の 70 %
+  // キー操縦: 押している間だけ最大歩幅の 70 %
   const k = live.keys;
-  const vm = DATA.params.v_max;
-  let vx = 0, vy = 0;
-  if (k.ArrowUp || k.w) vx += vm[0] * 0.7;
-  if (k.ArrowDown || k.s) vx -= vm[0] * 0.7;
-  if (k.ArrowLeft || k.a) vy += vm[1] * 0.7;
-  if (k.ArrowRight || k.d) vy -= vm[1] * 0.7;
-  return [vx, vy];
+  const sm = stepMaxOf(livePlanner);
+  let sx = 0, sy = 0;
+  if (k.ArrowUp || k.w) sx += sm[0] * 0.7;
+  if (k.ArrowDown || k.s) sx -= sm[0] * 0.7;
+  if (k.ArrowLeft || k.a) sy += sm[1] * 0.7;
+  if (k.ArrowRight || k.d) sy -= sm[1] * 0.7;
+  return [sx, sy];
 }
 
 function liveCmdNow() {
@@ -354,7 +359,7 @@ function pushLiveFrame(o, cmd) {
   k.stop.push(o.stopping ? 1 : 0); k.lock.push(o.locked ? 1 : 0);
   k.mf.push(live.eng.march ? 1 : 0);
   k.sm.push(null);          // 静的余裕は記録シナリオ (record.py) だけが出す
-  k.cx.push(cmd[0]); k.cy.push(cmd[1]); k.vx.push(o.v[0]); k.vy.push(o.v[1]);
+  k.cx.push(cmd[0]); k.cy.push(cmd[1]); k.sx.push(o.step[0]); k.sy.push(o.step[1]);
   k.xix.push(o.xi[0]); k.xiy.push(o.xi[1]);
   k.comx.push(o.com[0]); k.comy.push(o.com[1]);
   k.zx.push(o.zmp[0]); k.zy.push(o.zmp[1]);
@@ -532,8 +537,8 @@ function joyFromEvent(ev) {
   let dy = (ev.clientY - r.top - cy) / rad;
   const m = Math.hypot(dx, dy);
   if (m > 1) { dx /= m; dy /= m; }
-  const vm = DATA.params.v_max;
-  return [-dy * vm[0], -dx * vm[1]];   // 上 = +x 前, 左 = +y
+  const sm = stepMaxOf(livePlanner);
+  return [-dy * sm[0], -dx * sm[1]];   // 上 = +x 前, 左 = +y (歩幅 [m/歩])
 }
 joyCv.addEventListener('pointerdown', ev => {
   if (!live) return;
@@ -916,7 +921,6 @@ function reachRow(k, f) {
 
 function drawPipeStatic(k, f) {
   const sp = DATA.static.params;
-  const T = sp.stride_time;
   const mm = v => (v * 1000).toFixed(1) + ' mm';
   const dz = Math.hypot(k.zx[f] - k.comx[f], k.zy[f] - k.comy[f]);
   let dsup = '— (両足)';
@@ -932,9 +936,8 @@ function drawPipeStatic(k, f) {
     : (sm < 0 ? `<span class="reachwarn">⚠ 外 ${mm(-sm)}</span>` : mm(sm));
   return [
     ['計画', '', '静歩行 (static_walk)'],
-    ['生指令 v_cmd', '', fmt(k.cx[f], k.cy[f], 3) + ' m/s'],
-    ['整形後 v', '', fmt(k.vx[f], k.vy[f], 3) + ' m/s'],
-    ['歩幅 L = v·stride_time', '', fmt(k.vx[f] * T, k.vy[f] * T, 3) + ' m'],
+    ['生指令 (歩幅)', '', fmt(k.cx[f], k.cy[f], 3) + ' m'],
+    ['整形後の歩幅 L', '', fmt(k.sx[f], k.sy[f], 3) + ' m'],
     ['着地点 p_land', '', fmt(k.plx[f], k.ply[f])],
     ['|ZMP − 重心|', `許容 ${(sp.zmp_tol * 1000).toFixed(1)} mm`, mm(dz)],
     ['ZMP の静的余裕', '支持多角形の縁まで', smTxt],
@@ -946,12 +949,10 @@ function drawPipeStatic(k, f) {
 
 function drawPipe() {
   const k = sc.ticks, f = Math.floor(frame);
-  const T = DATA.params.t_step;
   const clampedNow = isClampedNow(f);
   const rows = sc.planner === 'static' ? drawPipeStatic(k, f) : [
-    ['生指令 v_cmd', '', fmt(k.cx[f], k.cy[f], 3) + ' m/s'],
-    ['整形後 v', '式(1)(2)', fmt(k.vx[f], k.vy[f], 3) + ' m/s'],
-    ['歩幅 L = vT', '式(4)', fmt(k.vx[f] * T, k.vy[f] * T, 3) + ' m'],
+    ['生指令 (歩幅)', '', fmt(k.cx[f], k.cy[f], 3) + ' m'],
+    ['整形後の歩幅 L', '式(1)(2)(4)', fmt(k.sx[f], k.sy[f], 3) + ' m'],
     ['名目着地 p_nom', '式(5)', fmt(k.pnx[f], k.pny[f])],
     ['DCMオフセット b', '式(8)', k.bx[f] == null ? '—' :
       `(${(k.bx[f] * 1000).toFixed(1)}, ${(k.by[f] * 1000).toFixed(1)}) mm`],
@@ -994,13 +995,13 @@ function drawJoy(f) {
   ctx.fillStyle = css('--muted'); ctx.font = '9px system-ui';
   ctx.fillText('前', cx - 5, cy - rad + 10);
   ctx.fillText('左', cx - rad + 3, cy + 3);
-  const vm = DATA.params.v_max;
-  const px = (vy) => cx - vy / vm[1] * rad * 0.9;
-  const py = (vx) => cy - vx / vm[0] * rad * 0.9;
+  const sm = stepMaxOf(sc.planner);
+  const px = (sy) => cx - sy / sm[1] * rad * 0.9;
+  const py = (sx) => cy - sx / sm[0] * rad * 0.9;
   // 生指令 (薄) と整形後 (濃)
   ctx.fillStyle = css('--muted');
   ctx.beginPath(); ctx.arc(px(k.cy[f]), py(k.cx[f]), 4, 0, 7); ctx.fill();
-  ctx.beginPath(); ctx.arc(px(k.vy[f]), py(k.vx[f]), 6, 0, 7);
+  ctx.beginPath(); ctx.arc(px(k.sy[f]), py(k.sx[f]), 6, 0, 7);
   ctx.fillStyle = css('--ink'); ctx.fill();
   ctx.lineWidth = 2; ctx.strokeStyle = css('--surface-1'); ctx.stroke();
 }
@@ -1013,7 +1014,7 @@ function buildSteps() {
     `<tr data-t0="${s.t0}"><td>${s.i}</td>` +
     `<td>${modeLabel[s.mode] || s.mode}</td>` +
     `<td>${s.sup === 1 ? '左' : '右'}</td>` +
-    `<td>${fmt(s.v[0], s.v[1], 2)}</td>` +
+    `<td>${fmt(s.step[0], s.step[1], 3)}</td>` +
     `<td>${s.b ? `(${(s.b[0] * 1000).toFixed(1)}, ${(s.b[1] * 1000).toFixed(1)})` : '—'}</td>` +
     `<td>${s.pland ? fmt(s.pland[0], s.pland[1]) : '—'}</td>` +
     `<td>${s.clamped ? '<span class="clampflag">⚠</span>' : ''}</td></tr>`
@@ -1041,12 +1042,14 @@ const paramGrid = document.getElementById('paramGrid');
   const rows = [
     ['z_c (骨盤高さ)', p.z_c + ' m'], ['T (歩周期)', p.t_step + ' s'],
     ['W (足間隔)', p.foot_spacing + ' m'], ['h_sw (遊脚高)', p.swing_height + ' m'],
-    ['φ_lock', p.swing_lock_phase], ['v_max', `(${p.v_max}) m/s`],
-    ['a_max', `(${p.a_max}) m/s²`],
+    ['φ_lock', p.swing_lock_phase], ['両足支持 Td', p.ds_time + ' s'],
+    ['1 歩の時間 Td + T', d.step_period + ' s'],
+    ['step_max (歩幅の上限)', `(${p.step_max}) m`],
+    ['step_rate (歩幅の変化の速さ)', `(${p.step_rate}) m/s`],
     ['クランプ (前後/外/内)', `${p.step_clamp_x}/${p.step_clamp_out}/${p.step_clamp_in} m`],
     ['k_dcm', p.k_dcm],
     ['ω = √(g/z_c)', d.omega + ' rad/s'], ['e^{ωT}', d.e_wt],
-    ['b_x @0.10 m/s', (d['b_x_at_0.10'] * 1000).toFixed(2) + ' mm'],
+    ['b_x @step_max', (d.b_x_at_step_max * 1000).toFixed(2) + ' mm'],
     ['b_y (横振り)', (d.b_y_lateral * 1000).toFixed(2) + ' mm'],
   ];
   if (DATA.static) {

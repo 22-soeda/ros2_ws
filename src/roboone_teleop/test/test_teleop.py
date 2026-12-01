@@ -25,8 +25,8 @@ PARAMS = {
     'rate_hz': 50.0, 'joy_timeout': 0.3, 'deadzone': 0.1,
     'axes.walk_x': 1, 'axes.walk_y': 0,
     'invert.walk_x': True, 'invert.walk_y': True,
-    'scale.x': 0.5, 'scale.y': 0.5,          # 表の上限 (範囲外は起動時に拒否)
-    'accel.x': 10.0, 'accel.y': 10.0,        # 同上。1 周期 (20ms) で 0.2 進む
+    'scale.x': 0.1, 'scale.y': 0.1,          # 表の上限 [m/歩] (範囲外は起動時に拒否)
+    'accel.x': 5.0, 'accel.y': 5.0,          # 同上。1 周期 (20ms) で 0.1 進む
     'buttons.deadman': 'b10', 'buttons.relax': 'b9',
     'buttons.home': 'b6', 'buttons.autonomy': 'b11',
     'buttons.hold': 'b7', 'buttons.march': 'a5-',
@@ -440,6 +440,32 @@ def test_autonomy_does_not_repeat_while_held(rig):
     assert teleop._auto
     n = len([v for v in harness.auto if v is True])
     assert n == 1, f'/autonomy true が {n} 回出ている'
+
+
+def test_autonomy_button_toggles_off_on_press(rig):
+    """自律中に自律ボタンを押すと、押した瞬間に手動へ戻る。トルクは入ったまま。"""
+    harness, teleop = rig
+    _enter_auto(harness, teleop)
+    harness.walk.clear()
+    _pump(harness, None, _btn(AUTO), seconds=0.06)     # autonomy_hold=0.3 より短い
+    assert not teleop._auto, '短押しで自律が止まらない'
+    assert harness.auto[-1] is False
+    assert not teleop._estop, '自律ボタンで脱力した'
+    _pump(harness, seconds=0.2)
+    assert harness.walk, '手動に戻っても /cmd_walk が出ていない'
+    assert all(m.linear.x == 0.0 for m in harness.walk)
+
+
+def test_autonomy_toggle_off_does_not_reenter_while_held(rig):
+    """切ったあと押しっぱなしでも入り直さない。離して長押しすると入る。"""
+    harness, teleop = rig
+    _enter_auto(harness, teleop)
+    _pump(harness, None, _btn(AUTO), seconds=1.0)      # autonomy_hold=0.3 を超えて保持
+    assert not teleop._auto, '押しっぱなしで入り直した'
+    _pump(harness, seconds=0.1)                        # 一度離す
+    _pump(harness, None, _btn(AUTO), seconds=0.5)
+    assert teleop._auto
+    assert harness.auto[-3:] == [True, False, True]
 
 
 # ---------------------------------------------------------------- 起動時の検査

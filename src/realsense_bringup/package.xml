@@ -18,6 +18,8 @@
   <depend>sensor_msgs</depend>
 
   <exec_depend>realsense2_camera</exec_depend>
+  <!-- scripts/rs_watchdog.py（IMU の見張り） -->
+  <exec_depend>rclpy</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
 

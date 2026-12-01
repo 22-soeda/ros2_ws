@@ -85,8 +85,29 @@ BZ1 (PKM13EPYH4000-A0) は共振 4.0kHz の外部駆動型で、共振から離�
 ## 起動
 
 ```bash
-ros2 run roboone_ui ui_node
+ros2 run roboone_ui ui_node      # デバイスのドライバ。/ui/* を受けて出すだけ
+ros2 run roboone_ui ui_status    # 機体の状態を /ui/* へ変換する（下の「状態表示」）
 ```
+
+`roboone_bringup` の launch は `ui:=true`（既定）で両方上げる。
+
+## 状態表示 (ui_status)
+
+`/motion/state`（latched）・`/autonomy`（latched）・`/behavior/state` を購読して、
+変化したときだけ `/ui/oled/text` `/ui/led/pattern` `/ui/buzzer` を出す
+（`roboone_ui/status_node.py`）。teleop の内部状態ではなく **motion が実際に入っている
+状態** を出す。`allow_torque:=false` でも motion の状態はそのまま表示される。
+
+| motion の状態 | OLED | LED | 入ったときの音 |
+|---|---|---|---|
+| （motion 未起動） | `NO MOTION` / `waiting` | `dark` | — |
+| `RELAX` | `RELAX` / `OPTIONS=home` | `estop` | `error`（最初の 1 回は鳴らさない） |
+| `ARMING` | `ARMING` | `warn` | — |
+| `HOLD` `WALK` `MOTION` `STAY`（手動） | 状態名 / 技名・`static`・`march` | `ready` | `beep` |
+| 同上 + `/autonomy` true | `AUTO <状態>` / behavior の状態 | `auto` | `ack` |
+
+自律で 2 行目が `no behavior` なら、behavior が上がっていない（`/cmd_walk` が来ないので
+機体は動かない）。
 
 ## トピック
 
@@ -103,16 +124,16 @@ ros2 run roboone_ui ui_node
 
 | LED プリセット | 色 | 使う場面 |
 |---|---|---|
-| `dark` | 消灯 | teleop がまだ `/joy` を受けていない |
+| `dark` | 消灯 | motion がまだ上がっていない |
 | `ready` | 緑 点灯 | 手動・武装済み（R1 で歩ける） |
-| `warn` | 黄 点滅 | デッドマンの再武装待ち |
+| `warn` | 黄 点滅 | 武装中（ARMING。保持姿勢へ移っている） |
 | `estop` | 赤 速い点滅 | 脱力（トルクOFF） |
 | `auto` | 青 点滅 | **自律動作中。人が近寄ってはいけない** |
 | `link` | シアン 点灯 | 無線テスト中 |
 
-`auto` / `link` は teleop の状態表示のために足したもの（`roboone_teleop` の README
-「状態表示」）。自律動作を青の点滅にしてあるのは、手動（緑の点灯）と一目で区別が
-付くようにするため。
+`auto` / `link` は teleop の状態表示のために足したもの（今は teleop からは出さず、
+`auto` は ui_status が使う。`link` は無線テストを外したので使い手が無い）。
+自律動作を青の点滅にしてあるのは、手動（緑の点灯）と一目で区別が付くようにするため。
 
 ### ★QoS の注意 — CLI から叩くときはフラグが要る
 

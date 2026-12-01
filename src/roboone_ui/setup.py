@@ -30,7 +30,8 @@ setup(
     },
     entry_points={
         'console_scripts': [
-            'ui_node = roboone_ui.ui_node:main'
+            'ui_node = roboone_ui.ui_node:main',
+            'ui_status = roboone_ui.status_node:main',
         ],
     },
 )

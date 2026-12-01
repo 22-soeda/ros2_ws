@@ -34,6 +34,12 @@ install(TARGETS rs_stream_test rs_imu_test rs_depth_test
 install(DIRECTORY launch config viz
   DESTINATION share/${PROJECT_NAME})
 
+# IMU の見張り。realsense.launch.py が realsense2_camera_node をこれの子として上げ、
+# IMU が途絶えたらノードごと上げ直す（README「倒れると IMU が戻らない」）
+install(PROGRAMS scripts/rs_watchdog.py
+  DESTINATION lib/${PROJECT_NAME}
+  RENAME rs_watchdog)
+
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
   ament_lint_auto_find_test_dependencies()

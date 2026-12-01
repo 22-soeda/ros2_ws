@@ -10,7 +10,7 @@
 //
 // 出力は WalkEngineJS._outputs() と同じ形なので、画面側はそのまま描ける。
 // 足踏み (指令ゼロでも歩き続ける) は可視化だけの包みで、template.html の
-// MarchStaticWalkEngineJS が _moving() を差し替える。
+// MarchStaticWalkEngineJS が _moving() を差し替える。指令は歩幅 [m/歩] (walkcore.js と同じ)。
 'use strict';
 
 const SW_K_QUINTIC = 10.0 / Math.sqrt(3.0);
@@ -23,8 +23,8 @@ function staticDefaultParams() {
     sole_length: 0.118, sole_width: 0.074,
     zmp_tol: 0.010, t_shift_min: 0.3, com_offset_y: 0.0,
     t_swing: 0.6, swing_height: 0.025, td_overdrive: 0.004, td_speed_max: 0.20,
-    stride_time: 0.60, v_max: [0.10, 0.04], a_max: [0.06, 0.03],
-    v_start_eps: 0.005, v_stop_eps: 0.010, loop_hz: 200.0,
+    step_max: [0.06, 0.024], step_rate: [0.036, 0.018],
+    step_start_eps: 0.003, step_stop_eps: 0.006, loop_hz: 200.0,
   };
 }
 
@@ -50,7 +50,7 @@ class StaticWalkEngineJS {
     this.t = 0.0;
     this.state = 'IDLE';
     this.stepIdx = 0;
-    this.v = [0.0, 0.0];
+    this.step = [0.0, 0.0];    // 整形後の歩幅指令 [m/歩]
     this.foot = { 1: [0.0, +w2], '-1': [0.0, -w2] };
     this.sup = 1;
     this.com = [0.0, 0.0];
@@ -89,7 +89,7 @@ class StaticWalkEngineJS {
     return [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
   }
 
-  _moving(eps) { return Math.hypot(this.v[0], this.v[1]) >= eps; }
+  _moving(eps) { return Math.hypot(this.step[0], this.step[1]) >= eps; }
 
   _feetAligned() {
     const a = this.foot[1], b = this.foot[-1];
@@ -102,21 +102,22 @@ class StaticWalkEngineJS {
     return [f[0], f[1] + this.sup * this.p.com_offset_y];
   }
 
-  _shapeCmd(vx, vy, dt) {           // walk_core と同じ (飽和・楕円・a_max)
+  _shapeCmd(sx, sy, dt) {           // walk_core と同じ (飽和・楕円・step_rate)
     const p = this.p;
-    vx = _swClamp(vx, -p.v_max[0], p.v_max[0]);
-    vy = _swClamp(vy, -p.v_max[1], p.v_max[1]);
-    const s = Math.hypot(vx / p.v_max[0], vy / p.v_max[1]);
-    if (s > 1.0) { vx /= s; vy /= s; }
-    const vin = [vx, vy];
+    sx = _swClamp(sx, -p.step_max[0], p.step_max[0]);
+    sy = _swClamp(sy, -p.step_max[1], p.step_max[1]);
+    const s = Math.hypot(sx / p.step_max[0], sy / p.step_max[1]);
+    if (s > 1.0) { sx /= s; sy /= s; }
+    const sIn = [sx, sy];
     for (let k = 0; k < 2; k++) {
-      this.v[k] += _swClamp(vin[k] - this.v[k], -p.a_max[k] * dt, p.a_max[k] * dt);
+      this.step[k] += _swClamp(sIn[k] - this.step[k], -p.step_rate[k] * dt, p.step_rate[k] * dt);
     }
   }
 
-  update(vxCmd, vyCmd, dt, estop) {
+  // sxCmd, syCmd は歩幅 [m/歩] (前 +x / 左 +y)
+  update(sxCmd, syCmd, dt, estop) {
     this.t += dt;
-    this._shapeCmd(vxCmd, vyCmd, dt);
+    this._shapeCmd(sxCmd, syCmd, dt);
     if (estop) this.state = 'ESTOP';
     if (this.state === 'ESTOP') return this._outputs();
     if (this.state === 'IDLE') this._tickIdle();
@@ -130,9 +131,9 @@ class StaticWalkEngineJS {
     this.comv = [0.0, 0.0];
     this.coma = [0.0, 0.0];
     this.phase = 0.0;
-    if (this._moving(this.p.v_start_eps)) {
-      const vy = this.v[1];
-      if (Math.abs(vy) > 1e-6) this.sup = vy > 0 ? -1 : 1;   // 進行方向側の足から踏み出す
+    if (this._moving(this.p.step_start_eps)) {
+      const sy = this.step[1];
+      if (Math.abs(sy) > 1e-6) this.sup = sy > 0 ? -1 : 1;   // 進行方向側の足から踏み出す
       else this.sup = 1;
       this._startShift(this._overSupport(), 'SHIFT');
     }
@@ -166,7 +167,7 @@ class StaticWalkEngineJS {
     if (this.state === 'STOP') {
       this.state = 'IDLE';
       this.phase = 0.0;
-    } else if (!this._moving(this.p.v_stop_eps) && this._feetAligned()) {
+    } else if (!this._moving(this.p.step_stop_eps) && this._feetAligned()) {
       this._startShift(this._midpoint(), 'STOP');
     } else {
       this._startSwing();
@@ -184,17 +185,17 @@ class StaticWalkEngineJS {
     this.swingR0 = this.foot[swing].slice();
     this.swingZ = 0.0;
     const ps = this.foot[this.sup];
-    if (this._moving(p.v_stop_eps)) {
+    if (this._moving(p.step_stop_eps)) {
       this.mode = 'walk';
-      this.pLand = [ps[0] + this.v[0] * p.stride_time,
-                    ps[1] + swing * p.foot_spacing + this.v[1] * p.stride_time];
+      this.pLand = [ps[0] + this.step[0],
+                    ps[1] + swing * p.foot_spacing + this.step[1]];
     } else {
       this.mode = 'stop';
       this.pLand = [ps[0], ps[1] + swing * p.foot_spacing];
     }
     this.steps.push({
       i: this.stepIdx, t0: this.t, sup: this.sup, mode: this.mode,
-      v: this.v.slice(), psup: ps.slice(),
+      step: this.step.slice(), psup: ps.slice(),
       pnom: this.pLand.slice(), pland: this.pLand.slice(), b: null, clamped: false, t1: null,
     });
   }
@@ -215,7 +216,7 @@ class StaticWalkEngineJS {
     this.swingZ = 0.0;
     this.steps[this.steps.length - 1].t1 = this.t;
     this.pLand = null;
-    if (this.mode === 'stop' || (!this._moving(this.p.v_stop_eps) && this._feetAligned())) {
+    if (this.mode === 'stop' || (!this._moving(this.p.step_stop_eps) && this._feetAligned())) {
       this._startShift(this._midpoint(), 'STOP');
     } else {
       this.sup = swing;
@@ -231,7 +232,7 @@ class StaticWalkEngineJS {
     return {
       t: this.t, state: this.state, stepIdx: this.stepIdx, phase: this.phase,
       support: swinging ? this.sup : 0,
-      v: this.v.slice(),
+      step: this.step.slice(),
       xi: [this.com[0] + this.comv[0] / w, this.com[1] + this.comv[1] / w],
       com: this.com.slice(),
       zmp: [this.com[0] - this.coma[0] / (w * w), this.com[1] - this.coma[1] / (w * w)],
@@ -249,7 +250,7 @@ class StaticWalkEngineJS {
 
 // ---------------------------------------------------------------------------
 // node 直接実行: 照合用 CSV (compare_walk_engines.py --engine static と同じプロファイル・列)
-//   node staticwalk.js <vx> <vy> [t_walk=9.5] [t_end=20.0] [dt=0.005] [params_json]
+//   node staticwalk.js <sx> <sy> [t_walk=9.5] [t_end=20.0] [dt=0.005] [params_json]
 // ---------------------------------------------------------------------------
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = { StaticWalkEngineJS, staticDefaultParams };
@@ -258,23 +259,23 @@ if (typeof process !== 'undefined' && typeof require !== 'undefined' &&
     require.main === module) {
   const argv = process.argv.slice(2);
   if (argv.length < 2) {
-    console.error('usage: node staticwalk.js <vx> <vy> [t_walk] [t_end] [dt] [params_json]');
+    console.error('usage: node staticwalk.js <sx> <sy> [t_walk] [t_end] [dt] [params_json]');
     process.exit(2);
   }
-  const vx = +argv[0], vy = +argv[1];
+  const sx = +argv[0], sy = +argv[1];
   const tWalk = argv.length > 2 ? +argv[2] : 9.5;
   const tEnd = argv.length > 3 ? +argv[3] : 20.0;
   const dt = argv.length > 4 ? +argv[4] : 0.005;
   const params = argv.length > 5 ? JSON.parse(argv[5]) : {};
   const stateCode = { IDLE: 0, STOP: 3, ESTOP: 4, SHIFT: 5, SWING: 6 };
   const e = new StaticWalkEngineJS(params);
-  const lines = ['t,st,ph,sup,vx,vy,xix,xiy,comx,comy,zx,zy,lfx,lfy,lfz,rfx,rfy,rfz'];
+  const lines = ['t,st,ph,sup,sx,sy,xix,xiy,comx,comy,zx,zy,lfx,lfy,lfz,rfx,rfy,rfz'];
   const n = Math.round(tEnd / dt);
   for (let i = 0; i < n; i++) {
     const t = i * dt;
     const on = t >= 0.5 && t < tWalk;
-    const o = e.update(on ? vx : 0.0, on ? vy : 0.0, dt, false);
-    lines.push([o.t, stateCode[o.state], o.phase, o.support, o.v[0], o.v[1],
+    const o = e.update(on ? sx : 0.0, on ? sy : 0.0, dt, false);
+    lines.push([o.t, stateCode[o.state], o.phase, o.support, o.step[0], o.step[1],
                 o.xi[0], o.xi[1], o.com[0], o.com[1], o.zmp[0], o.zmp[1],
                 o.leftFoot[0], o.leftFoot[1], o.leftFoot[2],
                 o.rightFoot[0], o.rightFoot[1], o.rightFoot[2]].map(String).join(','));

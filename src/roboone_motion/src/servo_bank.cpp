@@ -125,10 +125,13 @@ bool ServoBank::targets(int side, std::vector<int16_t> & out) const
   return true;
 }
 
-void ServoBank::states(int side, std::vector<ServoState> & out) const
+void ServoBank::states(
+  int side, std::vector<ServoState> & out, std::uint64_t * seq, double * stamp) const
 {
   std::lock_guard<std::mutex> lk(st_mtx_[side]);
   out = state_[side];
+  if (seq) {*seq = state_seq_[side];}
+  if (stamp) {*stamp = state_stamp_[side];}
 }
 
 BankCurrent ServoBank::takeCurrent(int side)
@@ -229,8 +232,12 @@ void ServoBank::busLoop(int s)
     if (tick++ % read_div == 0) {
       st.clear();
       bus_[s]->sync_read_states(ids, st);
+      const double stamp = std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
       std::lock_guard<std::mutex> lk(st_mtx_[s]);
       state_[s] = st;
+      ++state_seq_[s];
+      state_stamp_[s] = stamp;
       accumCurrent(s, st);
     }
 

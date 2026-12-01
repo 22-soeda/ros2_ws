@@ -4,9 +4,15 @@
 // ロジックを変えるときは必ず Python/C++/JS の 3 つを揃え、
 // src/roboone_walk_core/tools/compare_walk_engines.py で数値一致を確認すること。
 //
+// 指令は歩幅 [m/歩] (2026-09-26 から。それまでは速度 v で歩幅 = v·t_step)。
+//
+// 推定 ξ による踏み出し補正は update() の xiFb で受ける (engine.py の docstring)。
+// [0, 0] (省略) なら純フィードフォワード。
+//
 // node で直接実行すると照合用の CSV を吐く:
-//   node walkcore.js <vx> <vy> [t_walk=4.5] [t_end=8.0] [dt=0.005] [key=value ...]
+//   node walkcore.js <sx> <sy> [t_walk=4.5] [t_end=8.0] [dt=0.005] [key=value ...]
 // key=value は既定パラメータの上書き (walk_dump.cpp の kKeys と同じ並び)。
+// push_x / push_y は踏み出し補正の照合用の押し (walk_dump.cpp と同じ閉ループ)。
 'use strict';
 
 const WALK_STATES = ['IDLE', 'START', 'STEP', 'STOP', 'ESTOP'];
@@ -17,10 +23,10 @@ function walkDefaultParams() {
     swing_height: 0.05, swing_lock_phase: 0.70,
     td_overdrive: 0.004, td_speed_max: 0.20,
     swing_ratio: 1.0, ds_time: 0.0,
-    v_max: [0.10, 0.04], a_max: [0.06, 0.03],
+    step_max: [0.06, 0.024], step_rate: [0.036, 0.018],
     step_clamp_x: 0.04, step_clamp_out: 0.045, step_clamp_in: 0.020,
     start_pushoff_max: 0.15, k_dcm: 1.0, cmd_timeout: 0.5, loop_hz: 200.0,
-    v_start_eps: 0.005, v_stop_eps: 0.010, settle_eps: 0.002,
+    step_start_eps: 0.003, step_stop_eps: 0.006, settle_eps: 0.002,
     stop_outside_eps: 0.005,
   };
 }
@@ -55,7 +61,7 @@ class WalkEngineJS {
     this.t = 0.0;
     this.state = 'IDLE';
     this.stepIdx = 0;
-    this.v = [0.0, 0.0];
+    this.step = [0.0, 0.0];    // 整形後の歩幅指令 [m/歩]
     this.foot = { 1: [0.0, +w2], '-1': [0.0, -w2] };
     this.sup = 1;
     this.xi = [0.0, 0.0];
@@ -74,6 +80,9 @@ class WalkEngineJS {
     this.locked = false;
     this.stopping = false;
     this.stopPrep = false;
+    this.stepMode = 'walk';    // いまの歩のモード ('walk' / 'prep' / 'stop')
+    this.xiFb = [0.0, 0.0];    // 推定 ξ のずれ。update() の引数を周期ごとに入れ直す
+    this.xiShift = [0.0, 0.0]; // 着地で計画の ξ を付け直した量の累計
     // 両足支持 (ds_time > 0)。STEP の頭と、STOP の頭 (最後の両足支持) で使う
     this.inDs = false;
     this.dsT = 0.0;            // 両足支持の経過時間
@@ -83,23 +92,23 @@ class WalkEngineJS {
     this.steps = [];
   }
 
-  _shapeCmd(vx, vy, dt) {
+  _shapeCmd(sx, sy, dt) {
     const p = this.p;
-    vx = _clampv(vx, -p.v_max[0], p.v_max[0]);
-    vy = _clampv(vy, -p.v_max[1], p.v_max[1]);
-    const s = Math.hypot(vx / p.v_max[0], vy / p.v_max[1]);
-    if (s > 1.0) { vx /= s; vy /= s; }
-    const vin = [vx, vy];
+    sx = _clampv(sx, -p.step_max[0], p.step_max[0]);
+    sy = _clampv(sy, -p.step_max[1], p.step_max[1]);
+    const s = Math.hypot(sx / p.step_max[0], sy / p.step_max[1]);
+    if (s > 1.0) { sx /= s; sy /= s; }
+    const sIn = [sx, sy];
     for (let k = 0; k < 2; k++) {
-      this.v[k] += _clampv(vin[k] - this.v[k], -p.a_max[k] * dt, p.a_max[k] * dt);
+      this.step[k] += _clampv(sIn[k] - this.step[k], -p.step_rate[k] * dt, p.step_rate[k] * dt);
     }
   }
 
   // 戻り値 [pNom, bHere, bNext] (engine.py _step_params 参照)
   _stepParams() {
     const p = this.p;
-    const lx = this.v[0] * p.t_step;
-    const ly = this.v[1] * p.t_step;
+    const lx = this.step[0];   // 歩幅 (文書は L = v·T)
+    const ly = this.step[1];
     const w = p.foot_spacing;
     const sNext = -this.sup;
     const ps = this.foot[this.sup];
@@ -121,8 +130,8 @@ class WalkEngineJS {
   // cAfter はその次の歩の終わりの名目 (p_{i+1} から見た c_{i+2})。
   _stepParamsDs() {
     const p = this.p;
-    const lx = this.v[0] * p.t_step;
-    const ly = this.v[1] * p.t_step;
+    const lx = this.step[0];
+    const ly = this.step[1];
     const w = p.foot_spacing;
     const sNext = -this.sup;
     const ps = this.foot[this.sup];
@@ -156,9 +165,11 @@ class WalkEngineJS {
     return [_clampv(raw[0], xmin, xmax), _clampv(raw[1], ymin, ymax)];
   }
 
-  _predictXiEos() {
+  // fb = true なら計画の ξ に推定のずれ xiFb を足してから進める (文書式 48)
+  _predictXiEos(fb) {
     const p = this.p;
     const ps = this.foot[this.sup];
+    const f = fb ? this.xiFb : [0.0, 0.0];
     if (this.inDs) {
       // 両足支持の残りを閉形式で進めてから、単脚支持 Ts を丸ごと進める
       const w = walkOmega(p);
@@ -167,13 +178,13 @@ class WalkEngineJS {
       const out = [0, 0];
       for (let k = 0; k < 2; k++) {
         const v = this.dsRate[k] / w;
-        const relD = v + (this.xi[k] - this.zmp[k] - v) * eRem;   // ξ(Td) - p_i
+        const relD = v + (this.xi[k] + f[k] - this.zmp[k] - v) * eRem;   // ξ(Td) - p_i
         out[k] = ps[k] + relD * ewt;
       }
       return out;
     }
     const e = Math.exp(walkOmega(p) * (p.t_step - this.tLocal));
-    return [ps[0] + (this.xi[0] - ps[0]) * e, ps[1] + (this.xi[1] - ps[1]) * e];
+    return [ps[0] + (this.xi[0] + f[0] - ps[0]) * e, ps[1] + (this.xi[1] + f[1] - ps[1]) * e];
   }
 
   _updateLanding() {
@@ -181,7 +192,7 @@ class WalkEngineJS {
     if (p.ds_time > 0.0) {
       // 次の歩の終わりで定常解に戻る着地点。ずれの吸収に要るずらしは e^{ωTd}/κ 倍
       const [pNom, cNext] = this._stepParamsDs();
-      const xiEos = this._predictXiEos();
+      const xiEos = this._predictXiEos(true);
       const [ed, kappa] = walkDsConsts(p);
       const sp = this.foot[this.sup];
       const g = p.k_dcm * ed / kappa;
@@ -194,7 +205,7 @@ class WalkEngineJS {
       return;
     }
     const [pNom, , b] = this._stepParams();
-    const xiEos = this._predictXiEos();
+    const xiEos = this._predictXiEos(true);
     const raw = [0, 0];
     for (let k = 0; k < 2; k++) {
       raw[k] = pNom[k] + p.k_dcm * (xiEos[k] - (pNom[k] + b[k]));
@@ -275,7 +286,7 @@ class WalkEngineJS {
     const swing = -this.sup;
     this.swingR0 = this.foot[swing].slice();
     this.swingZ = 0.0;
-    const vSmall = Math.hypot(this.v[0], this.v[1]) < p.v_stop_eps;
+    const vSmall = Math.hypot(this.step[0], this.step[1]) < p.step_stop_eps;
     let mode;
     if (this.stopPrep) {
       mode = 'stop';
@@ -294,9 +305,10 @@ class WalkEngineJS {
       this.stopping = false;
       this._updateLanding();
     }
+    this.stepMode = mode;
     this.steps.push({
       i: this.stepIdx, t0: this.t, sup: this.sup, mode,
-      v: this.v.slice(), psup: this.foot[this.sup].slice(),
+      step: this.step.slice(), psup: this.foot[this.sup].slice(),
       pnom: null, pland: null, b: null, clamped: false, t1: null,
     });
   }
@@ -370,9 +382,11 @@ class WalkEngineJS {
     }
   }
 
-  update(vxCmd, vyCmd, dt, estop) {
+  // sxCmd, syCmd は歩幅 [m/歩] (前 +x / 左 +y)。xiFb は推定 ξ のずれ [m] (省略で [0, 0])
+  update(sxCmd, syCmd, dt, estop, xiFb) {
     this.t += dt;
-    this._shapeCmd(vxCmd, vyCmd, dt);
+    this.xiFb = xiFb ? [xiFb[0], xiFb[1]] : [0.0, 0.0];
+    this._shapeCmd(sxCmd, syCmd, dt);
     if (estop) this.state = 'ESTOP';
     if (this.state === 'ESTOP') return this._outputs();
     if (this.state === 'IDLE') this._tickIdle();
@@ -390,12 +404,12 @@ class WalkEngineJS {
     this.pNom = this.pLand = this.bNext = this.xiEos = null;
     this.clampBox = null;
     this.stopping = false;
-    if (Math.hypot(this.v[0], this.v[1]) >= this.p.v_start_eps) this._enterStart();
+    if (Math.hypot(this.step[0], this.step[1]) >= this.p.step_start_eps) this._enterStart();
   }
 
   _enterStart() {
-    const vy = this.v[1];
-    if (Math.abs(vy) > 1e-6) this.sup = vy > 0 ? -1 : 1;   // 遊脚 = 進行方向側
+    const sy = this.step[1];
+    if (Math.abs(sy) > 1e-6) this.sup = sy > 0 ? -1 : 1;   // 遊脚 = 進行方向側
     else this.sup = 1;
     this.state = 'START';
     this.tLocal = 0.0;
@@ -444,7 +458,7 @@ class WalkEngineJS {
       this._enterStep(p.ds_time > 0.0 ? this.startMid : undefined);
     } else if (this.tLocal > p.start_pushoff_max) {
       this.state = 'STOP';
-    } else if (Math.hypot(this.v[0], this.v[1]) < p.v_stop_eps) {
+    } else if (Math.hypot(this.step[0], this.step[1]) < p.step_stop_eps) {
       this.state = 'STOP';
     }
   }
@@ -484,6 +498,14 @@ class WalkEngineJS {
     this.foot[swing][0] = this.pLand[0];
     this.foot[swing][1] = this.pLand[1];
     this.swingZ = 0.0;
+    if (this.stepMode === 'walk') {
+      // 計画の ξ を推定へ付け直す (engine.py の docstring)
+      for (let k = 0; k < 2; k++) {
+        this.xi[k] += this.xiFb[k];
+        this.xiShift[k] += this.xiFb[k];
+      }
+    }
+    this.xiFb = [0.0, 0.0];    // この周期の残り (次の歩の着地点) で二度使わない
     if (this.stopping) {
       this.state = 'STOP';
       this.pNom = this.pLand = this.bNext = this.xiEos = null;
@@ -508,7 +530,7 @@ class WalkEngineJS {
     const [proj, dist] = this._projectBetweenFeet(this.xi);
     if (dist > p.stop_outside_eps) {
       this.sup = this._nearerFoot(this.xi);
-      this.v = [0.0, 0.0];
+      this.step = [0.0, 0.0];
       this._enterStep();
       return;
     }
@@ -553,7 +575,7 @@ class WalkEngineJS {
       support: (inStep && !inDs) ? this.sup : 0,
       doubleSupport: inDs,
       dsElapsed: inDs ? this.dsT : 0.0,
-      v: this.v.slice(), xi: this.xi.slice(), com: this.com.slice(),
+      step: this.step.slice(), xi: this.xi.slice(), com: this.com.slice(),
       zmp: this.zmp.slice(),
       leftFoot: [this.foot[1][0], this.foot[1][1],
                  (inStep && swing === 1) ? this.swingZ : 0.0],
@@ -567,6 +589,7 @@ class WalkEngineJS {
       clampBox: this.clampBox ? this.clampBox.slice() : null,
       locked: this.locked,
       stopping: this.stopping || this.stopPrep,
+      xiShift: this.xiShift.slice(),
     };
   }
 }
@@ -579,15 +602,16 @@ if (typeof process !== 'undefined' && typeof require !== 'undefined' &&
   const argv = process.argv.slice(2);
   if (argv.length < 2) {
     console.error(
-      'usage: node walkcore.js <vx> <vy> [t_walk=4.5] [t_end=8.0] [dt=0.005] [key=value ...]');
+      'usage: node walkcore.js <sx> <sy> [t_walk=4.5] [t_end=8.0] [dt=0.005] [key=value ...]');
     process.exit(2);
   }
-  const vx = +argv[0], vy = +argv[1];
+  const sx = +argv[0], sy = +argv[1];
   // 位置引数は '=' を含まないものだけ数える (walk_dump.cpp と同じ扱い)
   const params = walkDefaultParams();
   const KEYS = ['ds_time', 't_step', 'foot_spacing', 'swing_height', 'k_dcm',
-                'a_max_x', 'a_max_y'];
+                'step_rate_x', 'step_rate_y'];
   const pos = [4.5, 8.0, 0.005];
+  const push = [0.0, 0.0];
   let npos = 0;
   for (const a of argv.slice(2)) {
     const i = a.indexOf('=');
@@ -596,19 +620,26 @@ if (typeof process !== 'undefined' && typeof require !== 'undefined' &&
       continue;
     }
     const key = a.slice(0, i), val = +a.slice(i + 1);
+    if (key === 'push_x' || key === 'push_y') {
+      push[key === 'push_x' ? 0 : 1] = val;
+      continue;
+    }
     if (!KEYS.includes(key)) {
       console.error(`unknown key: ${a}`);
       process.exit(2);
     }
-    if (key === 'a_max_x') params.a_max[0] = val;
-    else if (key === 'a_max_y') params.a_max[1] = val;
+    if (key === 'step_rate_x') params.step_rate[0] = val;
+    else if (key === 'step_rate_y') params.step_rate[1] = val;
     else params[key] = val;
   }
   const tWalk = pos[0], tEnd = pos[1], dt = pos[2];
   const stateCode = { IDLE: 0, START: 1, STEP: 2, STOP: 3, ESTOP: 4 };
   const e = new WalkEngineJS(params);
-  const lines = ['t,st,ph,sup,vx,vy,xix,xiy,comx,comy,zx,zy,lfx,lfy,lfz,rfx,rfy,rfz'];
+  const lines = ['t,st,ph,sup,sx,sy,xix,xiy,comx,comy,zx,zy,lfx,lfy,lfz,rfx,rfy,rfz'];
   const n = Math.round(tEnd / dt);
+  const grow = Math.exp(walkOmega(params) * dt);
+  let err = [0.0, 0.0], shiftPrev = [0.0, 0.0], fb = [0.0, 0.0];
+  let pushed = false;
   const g = (x) => {
     // %.17g 相当 (往復可能な最短表現)
     const s = String(x);
@@ -617,8 +648,17 @@ if (typeof process !== 'undefined' && typeof require !== 'undefined' &&
   for (let i = 0; i < n; i++) {
     const t = i * dt;
     const on = t >= 0.5 && t < tWalk;
-    const o = e.update(on ? vx : 0.0, on ? vy : 0.0, dt, false);
-    lines.push([o.t, stateCode[o.state], o.phase, o.support, o.v[0], o.v[1],
+    const o = e.update(on ? sx : 0.0, on ? sy : 0.0, dt, false, fb);
+    for (let k = 0; k < 2; k++) err[k] = err[k] * grow - (o.xiShift[k] - shiftPrev[k]);
+    shiftPrev = o.xiShift;
+    if (!pushed && t >= 2.0) {
+      pushed = true;
+      err[0] += push[0];
+      err[1] += push[1];
+    }
+    if (o.state !== 'STEP') err = [0.0, 0.0];
+    fb = err.slice();
+    lines.push([o.t, stateCode[o.state], o.phase, o.support, o.step[0], o.step[1],
                 o.xi[0], o.xi[1], o.com[0], o.com[1], o.zmp[0], o.zmp[1],
                 o.leftFoot[0], o.leftFoot[1], o.leftFoot[2],
                 o.rightFoot[0], o.rightFoot[1], o.rightFoot[2]].map(g).join(','));

@@ -30,10 +30,27 @@ teleop 側が既に /autonomy で実装されている（roboone_teleop の docs
 
 **4. 近距離の死角から抜けるときの後退を、しゃがみ後の後退と同じ口にした。**
 どちらも「少し下がってやり直す」で、同時に起きることはない。
+
+**5. 腰 (ID7) を回して狙う（2026-09-26。aim.py）。** 文書の ENGAGE は「相手が正面
+±β_in に入ったら技を出す」で、腕は決め打ちだった。この機体は腰から上を ±90 deg
+回せるので、相手のいる側の腕を選び、当てる瞬間の腰の角度 ψ を付けて技を出す。
+入る条件も「|β| < β_in」から「|ψ| が規則の ±45 deg（から余裕を引いた値）以内」に
+広がる。歩いて向きを合わせる前に撃てるので、間合いに入ってから技までが短くなる。
+
+**6. 技の再生中は /opponent を捨てる。** カメラは胴に付いていて腰と一緒に回るので、
+技の間の観測は機体の正面から見た位置ではない。再生中と、終わってから
+tune.motion_blank_after 秒は、追跡も転倒判定も止める（位置も見失いのタイマも
+進めない。技の間に見失い扱いで軌跡が消えるのを防ぐ）。
+
+そのぶん連打すると相手を見ている時間が無くなり、転倒判定が回らない（倒れた相手を
+打ち続ける。規則 10.2(b)(i) のイエローカード）。そこで技のあとは、捨て終えてから
+さらに tune.restrike_wait 秒（既定は転倒判定の門 fallen_time と同じ 0.7 s）相手を
+見てからでないと次の技に入らない。連打の間隔は技 + 0.9 s ほどになる。
 """
 
 import math
 
+from . import aim as am
 from .keepalive import KeepAlive
 from .params import BehaviorParams
 from .ring import forward_cliff, RingPose
@@ -84,6 +101,11 @@ class BehaviorCore:
         self.t_since_fire = 0.0     # [s] 技を渡してからの経過
         self.motion_busy = False    # /motion/state の技再生中フラグの前周期値
         self.next_technique = 0     # 技を順に出すための添字
+        self.t_since_motion = float('inf')   # [s] 技の再生が終わってからの経過
+        self.blank = False          # この周期は観測を捨てているか
+        self.last_arm = am.LEFT     # 直前に狙って突いた腕。正面のときに交互に出す
+        self.aim_psi = None         # [rad] 直近に出した狙い（表示用）
+        self.aim_side = None
 
     # ================================================================== 1 周期
     def update(self, obs=None):
@@ -105,14 +127,21 @@ class BehaviorCore:
             self._on_start()
 
         # ------------------------------------------------- 観測の整形 (§2)
+        # 技の再生中（と終わった直後）は観測を捨てて、追跡を止めたまま持つ
+        # （冒頭の変更 6。カメラが腰と一緒に回っている）
+        self.t_since_motion = 0.0 if obs.motion_busy else self.t_since_motion + dt
+        blank = self.t_since_motion < p.tune.motion_blank_after
+        self.blank = blank
         # 検出器が外挿しているフレームは「新しい観測」ではない。取り込むと
         # 見失いのタイマ T_lost が戻ってしまい、いつまでも古い位置を信じる。
         # 外挿するならこちらでやるほうが正確でもある（tracking.py 冒頭）
         fresh = (obs.opponent_fresh and obs.opponent_status == STATUS_OK
-                 and not obs.opponent_extrapolated)
+                 and not obs.opponent_extrapolated and not blank)
         meas = obs.opponent_xy if (fresh and obs.opponent_xy is not None) else None
-        self.tracker.step(meas, self.last_cmd, dt)
-        self._expire_track()
+        if not blank:
+            self.tracker.step(meas, self.last_cmd, dt)
+            self._expire_track()
+        dbg['blank'] = 1.0 if blank else 0.0
 
         rng = self.tracker.rng
         # 転倒しているかどうかの 1 フレームの判断は検出器が z_top の絶対値で
@@ -293,9 +322,16 @@ class BehaviorCore:
 
         beta, rng = tr.bearing, tr.rng
 
-        if (self.state != ENGAGE
+        # 技の直後は、観測を捨て終えて (止めてある古い位置で撃たない) さらに
+        # restrike_wait だけ相手を見てから次の技に入る (倒れた相手を続けて打たない)
+        if (self.state != ENGAGE and self._rested()
                 and rng <= p.robot.strike_range + p.tune.range_eps
-                and abs(beta) < p.tune.bearing_in and self._may_strike()):
+                and self._in_strike_cone() and self._may_strike()):
+            if self._aiming():
+                return ENGAGE, 'ρ=%.2f β=%.1fdeg 狙い |ψ|=%.1fdeg' % (
+                    rng, math.degrees(beta),
+                    math.degrees(am.best_aim(tr.pos[0], tr.pos[1],
+                                             p.robot.shoulder_offset)))
             return ENGAGE, 'ρ=%.2f β=%.1fdeg' % (rng, math.degrees(beta))
 
         # 6. APPROACH — 見えていて正面。既に APPROACH なら β_out まで許す
@@ -309,6 +345,32 @@ class BehaviorCore:
         # 7. SEARCH
         return SEARCH, ('視野の端 β=%.1fdeg' % math.degrees(beta)
                         if tr.visible else '見失い (%.1fs)' % tr.t_since_obs)
+
+    def _rested(self):
+        """技のあと、次の技に入ってよいだけ相手を見たか (tune.restrike_wait)。"""
+        t = self.p.tune
+        return self.t_since_motion >= t.motion_blank_after + t.restrike_wait
+
+    def _aiming(self):
+        """腰を回して狙うか（robot.aim が立っていて、左右の技名がある）。"""
+        r = self.p.robot
+        return bool(r.aim and r.punch_right and r.punch_left)
+
+    def _aim_limit(self):
+        """[rad] 狙いの上限。規則の ±45 deg から余裕を引いたもの。"""
+        return self.p.match.attack_half_angle - self.p.tune.aim_margin
+
+    def _in_strike_cone(self):
+        """今の相手の位置で技を出せる向きか。
+
+        狙うときは「左右どちらかの腕で、腰の角度 |ψ| が上限以内に収まる」。
+        狙わないときは文書どおり「相手が正面 ±β_in」。
+        """
+        tr = self.tracker
+        if self._aiming():
+            return am.best_aim(tr.pos[0], tr.pos[1],
+                               self.p.robot.shoulder_offset) <= self._aim_limit()
+        return abs(tr.bearing) < self.p.tune.bearing_in
 
     def _may_strike(self):
         """しゃがみを含む技のあとの 3 歩の縛り（規則 10.2(l)）。"""
@@ -409,6 +471,8 @@ class BehaviorCore:
         """§4.5。技を 1 回渡し、再生中は歩行指令を出さない。"""
         if obs.motion_busy or self.technique is not None:
             return 0.0, 0.0, 0.0, None
+        if self._aiming():
+            return self._fire_aimed()
         names = list(self.p.robot.techniques or ())
         if not names:
             # 技がまだ 1 つも無い。ENGAGE に入っても出すものが無いので、
@@ -421,6 +485,32 @@ class BehaviorCore:
         self.technique_done = False
         self.t_since_fire = 0.0
         return 0.0, 0.0, 0.0, self.technique
+
+    def _fire_aimed(self):
+        """相手のいる側の腕を選び、当てる瞬間の腰の角度を付けて技を渡す（aim.py）。
+
+        渡すのは ``punch_r@12.5`` の形（motion の motion_library.hpp「狙いを付ける技」）。
+        ENGAGE に入ってから相手が動いて上限を超えていたら撃たない。規則の ±45 deg を
+        越えて突くことは無い。
+        """
+        r = self.p.robot
+        tr = self.tracker
+        prefer = am.RIGHT if self.last_arm == am.LEFT else am.LEFT
+        side, psi = am.choose_arm(tr.pos[0], tr.pos[1], r.shoulder_offset,
+                                  self.p.tune.aim_alternate_band, prefer)
+        if abs(psi) > self._aim_limit():
+            self.technique_done = True
+            self.reason = '狙い ψ=%.1fdeg が上限 %.0fdeg の外なので撃たない' % (
+                math.degrees(psi), math.degrees(self._aim_limit()))
+            return 0.0, 0.0, 0.0, None
+        name = r.punch_right if side == am.RIGHT else r.punch_left
+        self.last_arm = side
+        self.aim_psi, self.aim_side = psi, side
+        self.technique = name
+        self.technique_started = False
+        self.technique_done = False
+        self.t_since_fire = 0.0
+        return 0.0, 0.0, 0.0, '%s@%.1f' % (name, math.degrees(psi))
 
     def _act_retreat(self, obs, dbg):
         """§4.6。相手の反対向きと中央向きを混ぜて離れ、向きは相手に保つ。"""
@@ -476,6 +566,8 @@ class BehaviorCore:
         dbg['t_since_obs'] = min(tr.t_since_obs, 99.0)
         dbg['t_since_move'] = self.keepalive.t_since_move
         dbg['vx'], dbg['vy'], dbg['wz'] = self.last_cmd
+        dbg['aim_psi'] = self.aim_psi if self.aim_psi is not None else float('nan')
+        dbg['aim_side'] = {am.RIGHT: -1.0, am.LEFT: 1.0}.get(self.aim_side, float('nan'))
 
     def _command(self, vx, vy, wz, motion, dbg):
         return Command(vx=vx, vy=vy, wz=wz, motion=motion,

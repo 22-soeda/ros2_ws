@@ -22,32 +22,36 @@ YAML = Path(__file__).resolve().parents[1] / 'config' / 'static_gait.yaml'
 
 
 def run(cmd_fn, t_end, params=None):
-    """cmd_fn(t) -> (vx, vy) を t_end 秒流して (エンジン, 出力列) を返す。"""
+    """cmd_fn(t) -> (sx, sy) [m/歩] を t_end 秒流して (エンジン, 出力列) を返す。
+
+    指令は歩幅 (2026-09-26 から)。数値は既定の旧 stride_time 0.60 s で旧速度指令を
+    換算したもの (例: 旧 0.10 m/s = 歩幅 0.06 m)。
+    """
     e = StaticWalkEngine(params)
     outs = [e.update(*cmd_fn(i * DT), DT) for i in range(int(round(t_end / DT)))]
     return e, outs
 
 
-def stop_after(t_stop, vx, vy):
-    return lambda t: (vx, vy) if 0.5 <= t < t_stop else (0.0, 0.0)
+def stop_after(t_stop, sx, sy):
+    return lambda t: (sx, sy) if 0.5 <= t < t_stop else (0.0, 0.0)
 
 
 def stick(t):
     """指令を動かし続ける (前進 -> 斜め -> 後進 -> 横 -> 停止)。"""
     if t < 0.5 or t >= 24.0:
         return (0.0, 0.0)
-    return (0.10 * math.sin(0.37 * t), 0.04 * math.cos(0.23 * t))
+    return (0.06 * math.sin(0.37 * t), 0.024 * math.cos(0.23 * t))
 
 
 PROFILES = {
-    'fwd': stop_after(9.0, 0.10, 0.0),
-    'back': stop_after(9.0, -0.10, 0.0),
-    'left': stop_after(9.0, 0.0, 0.04),
-    'right': stop_after(9.0, 0.0, -0.04),
-    'diag': stop_after(9.0, 0.08, -0.025),
-    'diag_back': stop_after(9.0, -0.08, 0.025),
-    'rev': lambda t: ((0.10, 0.0) if 0.5 <= t < 7.0 else
-                      (-0.10, 0.0) if 7.0 <= t < 14.0 else (0.0, 0.0)),
+    'fwd': stop_after(9.0, 0.06, 0.0),
+    'back': stop_after(9.0, -0.06, 0.0),
+    'left': stop_after(9.0, 0.0, 0.024),
+    'right': stop_after(9.0, 0.0, -0.024),
+    'diag': stop_after(9.0, 0.048, -0.015),
+    'diag_back': stop_after(9.0, -0.048, 0.015),
+    'rev': lambda t: ((0.06, 0.0) if 0.5 <= t < 7.0 else
+                      (-0.06, 0.0) if 7.0 <= t < 14.0 else (0.0, 0.0)),
     'stick': stick,
 }
 
@@ -144,7 +148,7 @@ def test_trajectories_are_continuous(name):
     """重心・足先に飛びが無い。z は着地で overdrive ぶん (押し込みを抜く) だけ戻る。"""
     p = StaticGaitParams()
     _, outs = run(PROFILES[name], 30.0)
-    v_foot = 3.0 * max(p.v_max) * p.stride_time / p.t_swing + p.foot_spacing / p.t_swing * 2.0
+    v_foot = 3.0 * max(p.step_max) / p.t_swing + p.foot_spacing / p.t_swing * 2.0
     for a, b in zip(outs, outs[1:]):
         assert math.hypot(b.com[0] - a.com[0], b.com[1] - a.com[1]) < 0.5 * DT
         for fa, fb in ((a.left_foot, b.left_foot), (a.right_foot, b.right_foot)):
@@ -158,7 +162,7 @@ def test_stride_latched_at_swing_start():
     p = StaticGaitParams()
 
     def cmd(t):
-        return (0.10, 0.0) if int(t * 3) % 2 == 0 else (-0.10, 0.03)
+        return (0.06, 0.0) if int(t * 3) % 2 == 0 else (-0.06, 0.018)
     e, outs = run(cmd, 25.0)
     for a, b in zip(outs, outs[1:]):
         if a.state == SWING and b.state == SWING:
@@ -167,9 +171,9 @@ def test_stride_latched_at_swing_start():
     assert len(walked) >= 5
     for r in walked:
         swing = -r.support
-        assert r.p_land[0] == pytest.approx(r.p_support[0] + r.v[0] * p.stride_time, abs=1e-12)
+        assert r.p_land[0] == pytest.approx(r.p_support[0] + r.step[0], abs=1e-12)
         assert r.p_land[1] == pytest.approx(
-            r.p_support[1] + swing * p.foot_spacing + r.v[1] * p.stride_time, abs=1e-12)
+            r.p_support[1] + swing * p.foot_spacing + r.step[1], abs=1e-12)
 
 
 def test_swing_lands_and_height_profile():
@@ -202,19 +206,19 @@ def test_feet_never_overlap():
 
 
 def test_lateral_leads_with_travel_side_foot():
-    e, _ = run(stop_after(3.0, 0.0, 0.04), 4.0)
+    e, _ = run(stop_after(3.0, 0.0, 0.024), 4.0)
     assert e.steps[0].support == RIGHT     # 左へ → 右足支持で左足から
-    e, _ = run(stop_after(3.0, 0.0, -0.04), 4.0)
+    e, _ = run(stop_after(3.0, 0.0, -0.024), 4.0)
     assert e.steps[0].support == LEFT      # 右へ → 左足支持で右足から
 
 
-@pytest.mark.parametrize('vx,vy,ex,ey', [
-    (0.10, 0.0, 1, 0), (-0.10, 0.0, -1, 0),
-    (0.0, 0.04, 0, 1), (0.0, -0.04, 0, -1),
-    (0.08, 0.025, 1, 1), (-0.08, -0.025, -1, -1),
+@pytest.mark.parametrize('sx,sy,ex,ey', [
+    (0.06, 0.0, 1, 0), (-0.06, 0.0, -1, 0),
+    (0.0, 0.024, 0, 1), (0.0, -0.024, 0, -1),
+    (0.048, 0.015, 1, 1), (-0.048, -0.015, -1, -1),
 ])
-def test_net_displacement_direction(vx, vy, ex, ey):
-    e, outs = run(stop_after(12.0, vx, vy), 25.0)
+def test_net_displacement_direction(sx, sy, ex, ey):
+    e, outs = run(stop_after(12.0, sx, sy), 25.0)
     o = outs[-1]
     assert o.state == IDLE
     mid = [(o.left_foot[0] + o.right_foot[0]) / 2, (o.left_foot[1] + o.right_foot[1]) / 2]
@@ -229,7 +233,7 @@ def test_forward_speed_matches_check():
     """定常前進の速さが check_static_gait の見積もりどおり。"""
     p = StaticGaitParams()
     r = check_static_gait(p)
-    e, outs = run(lambda t: (0.10, 0.0), 60.0)
+    e, outs = run(lambda t: (0.06, 0.0), 60.0)
     walked = [s for s in e.steps if s.mode == 'walk'][4:]
     dt = walked[-1].t_start - walked[0].t_start
     dx = walked[-1].p_support[0] - walked[0].p_support[0]
@@ -247,19 +251,19 @@ def _assert_stopped(o, p):
     assert o.com[1] == pytest.approx((lf[1] + rf[1]) / 2, abs=1e-12)
 
 
-@pytest.mark.parametrize('cmd', [(0.10, 0.0), (0.08, -0.025), (0.0, 0.04)])
+@pytest.mark.parametrize('cmd', [(0.06, 0.0), (0.048, -0.015), (0.0, 0.024)])
 @pytest.mark.parametrize('t_stop', [0.52 + 0.37 * k for k in range(24)])
 def test_stops_from_any_time(cmd, t_stop):
     """どの位相で指令を離しても、足を揃えて中点に立つ。
 
-    整形後の速度は a_max で落ちるので、離してすぐは小さな歩を踏むことがある。
-    速度が v_stop_eps を下回ったあとに始まる歩は、足を揃える 1 歩だけ。
+    整形後の歩幅は step_rate で落ちるので、離してすぐは小さな歩を踏むことがある。
+    歩幅が step_stop_eps を下回ったあとに始まる歩は、足を揃える 1 歩だけ。
     """
     p = StaticGaitParams()
     e, outs = run(stop_after(t_stop, *cmd), t_stop + 12.0)
     _assert_stopped(outs[-1], p)
     t_quiet = next(o.t for o in outs
-                   if o.t > t_stop and math.hypot(*o.v) < p.v_stop_eps)
+                   if o.t > t_stop and math.hypot(*o.step) < p.step_stop_eps)
     after = [s for s in e.steps if s.t_start >= t_quiet]
     assert len(after) <= 1
     assert all(s.mode == 'stop' for s in after)
@@ -268,7 +272,7 @@ def test_stops_from_any_time(cmd, t_stop):
 def test_immediate_release_does_not_step():
     """一瞬だけ倒して離す: 重心を寄せたあと振り出さずに戻る。"""
     p = StaticGaitParams()
-    e, outs = run(lambda t: (0.10, 0.0) if 0.5 <= t < 0.6 else (0.0, 0.0), 8.0)
+    e, outs = run(lambda t: (0.06, 0.0) if 0.5 <= t < 0.6 else (0.0, 0.0), 8.0)
     _assert_stopped(outs[-1], p)
     assert all(o.state in (IDLE, SHIFT, STOP, SWING) for o in outs)
     assert outs[-1].left_foot[:2] == (0.0, p.foot_spacing / 2)
@@ -282,7 +286,7 @@ def test_resume_during_stop_finishes_first():
     states = []
     for i in range(int(40.0 / DT)):
         t = i * DT
-        cmd = (0.10, 0.0) if (0.5 <= t < 5.0 or (seen_stop and t < 30.0)) else (0.0, 0.0)
+        cmd = (0.06, 0.0) if (0.5 <= t < 5.0 or (seen_stop and t < 30.0)) else (0.0, 0.0)
         o = e.update(*cmd, DT)
         if o.state == STOP:
             seen_stop = True
@@ -306,16 +310,16 @@ def test_command_shaping_saturates():
     p = StaticGaitParams()
     _, outs = run(lambda t: (10.0, 10.0), 5.0)
     for o in outs:
-        s = math.hypot(o.v[0] / p.v_max[0], o.v[1] / p.v_max[1])
+        s = math.hypot(o.step[0] / p.step_max[0], o.step[1] / p.step_max[1])
         assert s <= 1.0 + 1e-6
 
 
 def test_estop_freezes():
     e = StaticWalkEngine()
     for _ in range(int(3.0 / DT)):
-        e.update(0.1, 0.0, DT)
-    o1 = e.update(0.1, 0.0, DT, estop=True)
-    o2 = e.update(0.1, 0.0, DT, estop=False)   # ラッチ: 解除は reset (home 技) から
+        e.update(0.06, 0.0, DT)
+    o1 = e.update(0.06, 0.0, DT, estop=True)
+    o2 = e.update(0.06, 0.0, DT, estop=False)   # ラッチ: 解除は reset (home 技) から
     assert o1.state == 'ESTOP' and o2.state == 'ESTOP'
     assert o1.left_foot == o2.left_foot and o1.com == o2.com
     e.reset()

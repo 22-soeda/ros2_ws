@@ -33,6 +33,12 @@
 //  [10] 荷重の前送り (load_ff.hpp)。荷重の割合が ZMP の射影どおりに出ること、
 //       遊脚には足さないこと、伸ばし量の合計が sink のまま (骨盤が上下しない) こと、
 //       既定 (sink = 0) で足先が動かないこと
+//  [11] 狙い (motion_library.hpp「狙いを付ける技」)。"punch_r@12" を技名と角度に分けること、
+//       腰のヨー R7 が当てる瞬間に狙いの角度になること、±45 deg に丸めること、
+//       角度の無い要求は既定の狙いで出ること、状態機械を通しても同じこと
+//  [12] 推定 ξ と踏み出し補正 (dcm_estimator.hpp)。実測が計画どおりなら推定 ξ が計画の ξ に
+//       重なること、胴体の傾き・角速度の向き、遅れて付いてくる実測を delay で合わせられること、
+//       ゲイン・出す条件・上限、着地の付け直しを二重に数えないこと
 //
 // 落ちたら戻り値 1。config を書き換えたあとに 1 回通しておくところ。
 #include <algorithm>
@@ -46,6 +52,7 @@
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
 
+#include "roboone_motion/dcm_estimator.hpp"
 #include "roboone_motion/imu_attitude.hpp"
 #include "roboone_motion/load_ff.hpp"
 #include "roboone_motion/motion_config.hpp"
@@ -650,8 +657,8 @@ int main(int argc, char ** argv)
         t = c->step(now, dt, &meas, why, true);
       }
       check(t.state == rm::State::STAY, "その場保持の武装が終わったら HOLD ではなく STAY");
-      // STAY は /cmd_walk を受けない (寝ている間に歩き出さない)
-      c->setWalkCmd(0.05, 0.0, 0.0, now);
+      // STAY は /cmd_walk を受けない (寝ている間に歩き出さない)。指令は歩幅 [m/歩]
+      c->setWalkCmd(0.0175, 0.0, 0.0, now);
       for (int i = 0; i < 40; ++i) {
         now += dt;
         t = c->step(now, dt, &meas, why, true);
@@ -710,7 +717,7 @@ int main(int argc, char ** argv)
       // 3.3 歩ぶん歩かせる
       for (int i = 0; i < n_walk; ++i) {
         now += dt;
-        c->setWalkCmd(0.05, 0.0, 0.0, now);
+        c->setWalkCmd(0.0175, 0.0, 0.0, now);   // 歩幅 17.5mm (旧 0.05 m/s x 0.35 s)
         t = c->step(now, dt, &meas, why, true);
         changes += t.state_changed ? 1 : 0;
         saw_walk = saw_walk || t.state == rm::State::WALK;
@@ -783,7 +790,7 @@ int main(int argc, char ** argv)
       // （重心の静止判定 settle_eps と、最後の歩の着地補正）だけ
       for (int i = 0; i < 400; ++i) {
         now += dt;
-        c.setWalkCmd(0.05, 0.0, 0.0, now);
+        c.setWalkCmd(0.0175, 0.0, 0.0, now);
         t = c.step(now, dt, &meas8, why, true);
       }
       for (int i = 0; i < 800; ++i) {
@@ -1600,7 +1607,7 @@ int main(int argc, char ** argv)
       codec.configure(&map, body_pitch);
       for (int i = 0; i < 2400; ++i) {
         now += dt;
-        c->setWalkCmd(i < 800 ? 0.05 : 0.0, 0.0, 0.0, now);
+        c->setWalkCmd(i < 800 ? 0.0175 : 0.0, 0.0, 0.0, now);
         t = c->step(now, dt, &meas, why, true);
         const rm::rwc::WalkOutputs * wo = c->walkOutputs();
         saw_ds = saw_ds || (wo && wo->double_support);
@@ -1745,14 +1752,14 @@ int main(int argc, char ** argv)
       // yaml の読み込み: 列も読め、知らないキーは警告
       const std::string tmp = "/tmp/motion_selftest_static_gait.yaml";
       if (FILE * fp = std::fopen(tmp.c_str(), "w")) {
-        std::fputs("zmp_tol: 0.012\nv_max: [0.08, 0.03]\nt_step: 0.6\n", fp);
+        std::fputs("zmp_tol: 0.012\nstep_max: [0.048, 0.018]\nt_step: 0.6\n", fp);
         std::fclose(fp);
       }
       rm::rwc::StaticGaitParams got;
       rm::loadStaticGait(tmp, got, ev);
       const int nw = count(ev, rm::EventLevel::Warn, false);
       check(
-        got.zmp_tol == 0.012 && got.v_max[0] == 0.08 && got.v_max[1] == 0.03 && nw == 1,
+        got.zmp_tol == 0.012 && got.step_max[0] == 0.048 && got.step_max[1] == 0.018 && nw == 1,
         fmt(
           "static_gait.yaml の読み込み: 列も読み、知らないキー (t_step) は警告 %d 件", nw));
       std::remove(tmp.c_str());
@@ -1791,7 +1798,7 @@ int main(int argc, char ** argv)
       double lat_dev = 0.0, x_dev = 0.0, z_max = -1e9;
       for (int i = 0; i < static_cast<int>(12.0 / dt); ++i) {
         now += dt;
-        c.setWalkCmd(0.10, 0.0, 0.0, now);
+        c.setWalkCmd(0.06, 0.0, 0.0, now);    // 歩幅 60mm (静歩行の既定の step_max)
         t = c.step(now, dt, &meas5, why, true);
         changes += t.state_changed ? 1 : 0;
         const rm::rwc::WalkOutputs * w = c.walkOutputs();
@@ -1821,7 +1828,7 @@ int main(int argc, char ** argv)
         fmt("遊脚はホーム姿勢の高さから足上げ %.0fmm まで上がる (最高 %.1fmm)",
         walk.stat.swing_height * 1000.0, z_max));
 
-      // 止まるまで: 指令の減速 (a_max で約 1.7s) の間の歩 + 揃える歩 + 中点へ戻す移動
+      // 止まるまで: 指令の減速 (step_rate で約 1.7s) の間の歩 + 揃える歩 + 中点へ戻す移動
       for (int i = 0; i < static_cast<int>(12.0 / dt); ++i) {
         now += dt;
         c.setWalkCmd(0.0, 0.0, 0.0, now);
@@ -1843,7 +1850,7 @@ int main(int argc, char ** argv)
       // 振り出しの途中で脱力が来たら、すぐ RELAX
       for (int i = 0; i < static_cast<int>(10.0 / dt); ++i) {
         now += dt;
-        c.setWalkCmd(0.10, 0.0, 0.0, now);
+        c.setWalkCmd(0.06, 0.0, 0.0, now);
         t = c.step(now, dt, &meas5, why, true);
         if (c.walkOutputs() && c.walkOutputs()->state == rm::rwc::State::SWING) {break;}
       }
@@ -2030,8 +2037,8 @@ int main(int argc, char ** argv)
         double prev_share = -1.0, prev_z = 0.0;
         max_share_jump = max_foot_jump = 0.0;
         for (int i = 0; i < 4000; ++i) {
-          const rm::rwc::WalkOutputs o = is_static ? st.update(0.10, 0.0, dt)
-            : dy.update(0.10, 0.0, dt);
+          const rm::rwc::WalkOutputs o = is_static ? st.update(0.06, 0.0, dt)
+            : dy.update(0.06, 0.0, dt);
           rm::FootPose g[rm::kNumSide];
           for (int s = 0; s < rm::kNumSide; ++s) {g[s].p.z = -261.0;}
           double sr[rm::kNumSide];
@@ -2098,7 +2105,7 @@ int main(int argc, char ** argv)
           }
           for (int i = 0; i < static_cast<int>(12.0 / dt10); ++i) {
             now += dt10;
-            c.setWalkCmd(0.10, 0.0, 0.0, now);
+            c.setWalkCmd(0.06, 0.0, 0.0, now);
             c.setLoadFf(q);
             c.step(now, dt10, &meas10, why10, true);
             const rm::rwc::WalkOutputs * w = c.walkOutputs();
@@ -2126,6 +2133,395 @@ int main(int argc, char ** argv)
         fmt(
           "歩かせると片足支持の支持脚だけが sink 4.0mm ぶん伸びる"
           " (ずれ %.2g mm / 遊脚の動き %.2g mm、%zu 点)", sup_d, sw_d, sup0.size()));
+    }
+  }
+
+  // =======================================================================
+  // [11] 狙い — 腰のヨー (R7) で技の向きを相手へ合わせる
+  // =======================================================================
+  std::printf("\n[11] 狙い (motion_library.hpp「狙いを付ける技」)\n");
+  {
+    std::string nm;
+    bool ha = true;
+    double ad = 1.0;
+    check(
+      rm::parseMotionRequest("punch_r", nm, ha, ad) && nm == "punch_r" && !ha,
+      "角度の無い要求はそのまま技名 (teleop の形)");
+    check(
+      rm::parseMotionRequest("punch_l@-12.5", nm, ha, ad) && nm == "punch_l" && ha &&
+      std::abs(ad + 12.5) < 1e-12, "\"punch_l@-12.5\" を技名と -12.5 deg に分ける");
+    check(
+      !rm::parseMotionRequest("punch_r@", nm, ha, ad) &&
+      !rm::parseMotionRequest("punch_r@abc", nm, ha, ad) &&
+      !rm::parseMotionRequest("punch_r@12x", nm, ha, ad) &&
+      !rm::parseMotionRequest("punch_r@nan", nm, ha, ad), "読めない角度は断る");
+
+    const int r7 = map.arm_index("R7");
+    check(r7 >= 0, "R7 (腰のヨー) が引ける");
+    rm::MotionLibrary lib11;
+    std::string e11;
+    const bool ok11 = r7 >= 0 && lib11.load(motions_path, map, e11);
+    if (!ok11) {check(false, "motions.yaml を読めない: " + e11);}
+    const rm::Motion * pr = ok11 ? lib11.find("punch_r") : nullptr;
+    const rm::Motion * pl = ok11 ? lib11.find("punch_l") : nullptr;
+    check(
+      pr && pl && pr->aimable() && pl->aimable() && pr->aim_arm == r7 && pl->aim_arm == r7 &&
+      pr->aim_limit == 45.0 && pl->aim_limit == 45.0,
+      "punch_r / punch_l は R7 で狙い、上限は ±45 deg (競技規則)");
+    if (pr && pl && pr->aimable() && pl->aimable() && pr->frames.size() >= 3) {
+      const std::size_t k = static_cast<std::size_t>(r7);
+      auto r7s = [&](const rm::Motion & m) {
+          std::vector<double> v;
+          for (const auto & f : m.frames) {v.push_back(f.has_arm[k] ? f.arm[k] : NAN);}
+          return v;
+        };
+      rm::Motion out;
+      std::string note;
+      double a = rm::aimMotion(*pr, true, 12.0, out, note);
+      auto v = r7s(out);
+      check(
+        a == 12.0 && note.empty() && std::abs(v[0] + 8.0) < 1e-9 &&
+        std::abs(v[1] - 12.0) < 1e-9 && std::abs(v[2] - 12.0) < 1e-9,
+        fmt(
+          "punch_r@12: 溜め %.1f / 当てる %.1f / 戻し %.1f deg (期待 -8 / 12 / 12)",
+          v[0], v[1], v[2]));
+      check(
+        pr->frames[1].has_arm[k] && std::abs(pr->frames[1].arm[k]) < 1e-12,
+        "元の技は書き換えない (R7 は差 0 のまま)");
+
+      a = rm::aimMotion(*pr, false, 0.0, out, note);
+      v = r7s(out);
+      rm::Motion outl;
+      const double al = rm::aimMotion(*pl, false, 0.0, outl, note);
+      const auto vl = r7s(outl);
+      check(
+        a == 20.0 && al == -20.0 && std::abs(v[0]) < 1e-9 && std::abs(v[1] - 20.0) < 1e-9 &&
+        std::abs(vl[0]) < 1e-9 && std::abs(vl[1] + 20.0) < 1e-9,
+        fmt(
+          "角度の無い要求は既定: 右 %.0f->%.0f / 左 %.0f->%.0f deg (左右対称)",
+          v[0], v[1], vl[0], vl[1]));
+
+      a = rm::aimMotion(*pr, true, 60.0, out, note);
+      const double b = rm::aimMotion(*pl, true, -90.0, outl, note);
+      v = r7s(out);
+      check(
+        a == 45.0 && b == -45.0 && !note.empty() && std::abs(v[1] - 45.0) < 1e-9,
+        fmt("±45 deg を超える狙いは丸める (60 -> %.0f, -90 -> %.0f)", a, b));
+
+      // 再生: 当てる瞬間 (溜め 0.20 + 突き 0.12) に R7 が狙い、戻りきったら 0
+      rm::aimMotion(*pr, true, -15.0, out, note);
+      const rm::BodyPose from = stancePose(map.num_arm());
+      rm::MotionPlayer player;
+      player.start(out, from, from, 0.0, map);
+      rm::BodyPose q;
+      player.sample(0.32, q);
+      const double at_hit = q.arm[k];
+      player.sample(player.duration() + 0.01, q);
+      check(
+        std::abs(at_hit + 15.0) < 1e-6 && std::abs(q.arm[k]) < 1e-9,
+        fmt("再生で当てる瞬間の R7 = %.2f deg (狙い -15)、戻ったあと %.2f", at_hit, q.arm[k]));
+    }
+
+    // 状態機械を通す: HOLD から "punch_l@-30" → 当てる瞬間の目標の R7 が -30
+    if (home_ok && ok11 && pl && pl->aimable()) {
+      rm::MotionController c;
+      rm::MotionController::Options copt;
+      c.configure(&map, &lib11, gait, home, body_pitch, copt);
+      const rm::BodyPose meas = asMeasured(map, home);
+      const double dt = 1.0 / 200.0;
+      c.setEstop(false);
+      c.requestMotion("home");
+      double now = 0.0;
+      auto t = c.step(now, dt, &meas, "(テスト)", true);
+      for (int i = 0; i < 1000 && t.state != rm::State::HOLD; ++i) {
+        now += dt;
+        t = c.step(now, dt, &meas, "(テスト)", true);
+      }
+      c.requestMotion("punch_l@-30");
+      now += dt;
+      t = c.step(now, dt, &meas, "(テスト)", true);
+      const std::string st = c.stateText();
+      const double t0 = now;
+      double at_hit = NAN;
+      while (now < t0 + 0.32 - 1e-9) {
+        now += dt;
+        t = c.step(now, dt, &meas, "(テスト)", true);
+      }
+      if (t.target) {at_hit = t.target->arm[static_cast<std::size_t>(r7)];}
+      check(
+        st == "MOTION:punch_l" && std::abs(at_hit + 30.0) < 0.5,
+        fmt(
+          "状態機械: \"punch_l@-30\" で %s、当てる瞬間の R7 目標 %.2f deg", st.c_str(),
+          at_hit));
+      rm::Event e;
+      bool bad = false;
+      c.requestMotion("punch_r@xyz");
+      now += dt;
+      c.step(now, dt, &meas, "(テスト)", true);
+      while (c.popEvent(e)) {
+        if (e.text.find("読めない技の指定") != std::string::npos) {bad = true;}
+      }
+      check(bad, "読めない角度の要求は警告を出して捨てる");
+    }
+  }
+
+  // ------------------------------------------------------------------------
+  // [12] 推定 ξ と踏み出し補正 (dcm_estimator.hpp)。実機も config も使わない
+  // ------------------------------------------------------------------------
+  std::printf("\n[12] 推定 ξ と踏み出し補正 (dcm_estimator.hpp)\n");
+  {
+    // 計画は実機に近い動歩行 (値はここで決める。yaml の調整に左右されない)
+    rm::WalkSetup w12;
+    w12.gait.z_c = 0.280;
+    w12.gait.t_step = 0.35;
+    w12.gait.ds_time = 0.05;
+    w12.gait.foot_spacing = 0.130;
+    rm::BodyPose home12;
+    for (int s = 0; s < rm::kNumSide; ++s) {
+      const double lat = (s == rm::kLeft) ? +1.0 : -1.0;
+      home12.foot[s].p = rk::Vec3{0.0, lat * 89.3, -280.0};
+    }
+    rk::Vec3 off12[rm::kNumSide];
+    rm::walkStanceOffset(w12, home12, off12);
+    const double om12 = w12.omega();
+    const double dt12 = 0.005;
+    rm::Attitude flat;
+    flat.valid = true;
+
+    // 計画を歩かせ、各周期の出力と「計画どおりの足裏」(実測の代わり) を積む
+    struct Tick12
+    {
+      rm::rwc::WalkOutputs o;
+      rm::BodyPose meas;
+    };
+    std::vector<Tick12> plan12;
+    {
+      rm::rwc::WalkEngine eng{w12.gait};
+      for (int i = 0; i < static_cast<int>(7.0 / dt12); ++i) {
+        const double t = i * dt12;
+        const bool on = t >= 0.3 && t < 3.0;
+        Tick12 k;
+        k.o = eng.update(on ? 0.028 : 0.0, on ? 0.006 : 0.0, dt12);
+        rm::FootPose f[rm::kNumSide];
+        rm::walkFeet(k.o, off12, home12, f);
+        for (int s = 0; s < rm::kNumSide; ++s) {
+          k.meas.foot[s] = f[s];
+        }
+        plan12.push_back(k);
+      }
+    }
+    auto input12 = [&](std::size_t i, std::size_t j, const rm::Attitude * att) {
+        rm::DcmEstimator::Input in;
+        in.now = static_cast<double>(i) * dt12;
+        in.dt = dt12;
+        in.walk = &plan12[i].o;
+        in.meas = &plan12[j].meas;
+        for (int s = 0; s < rm::kNumSide; ++s) {
+          in.side_read[s] = true;
+          in.seq[s] = i + 1;              // 毎周期新しい読み出し
+          in.stamp[s] = static_cast<double>(i) * dt12;
+        }
+        in.att = att;
+        in.att_age = 0.0;
+        return in;
+      };
+    // 実測を lag 周期遅らせて推定器を回し、推定 ξ と (同じだけ遅れた) 計画の ξ の差と、
+    // ずれ e の最大を返す
+    // tol を超えた周期の数を n_over に返す
+    double com_step = 0.0;
+    auto runLag = [&](const rm::DcmParams & prm, std::size_t lag, double & d_xi, double & d_err,
+      int & n_over) {
+        rm::DcmEstimator est;
+        est.configure(om12, off12, 0.0);
+        est.setParams(prm);
+        d_xi = d_err = 0.0;
+        n_over = 0;
+        for (std::size_t i = 0; i < plan12.size(); ++i) {
+          const std::size_t j = i >= lag ? i - lag : 0;
+          const auto & out = est.update(input12(i, j, &flat));
+          if (i < 60) {continue;}         // 差分と LPF が立ち上がるまで
+          const rm::rwc::WalkOutputs & oj = plan12[j].o;
+          // 比べるのは歩いている間だけ。止まって IDLE に入る周期は計画の重心が中点へ
+          // settle_eps (2mm) まで跳ぶので、関節の差分がそれを速さとして拾う (補正は STEP
+          // でしか出さないので実害は無い)
+          if (oj.state != rm::rwc::State::STEP) {continue;}
+          const double dx = std::hypot(out.xi[0] - oj.xi[0], out.xi[1] - oj.xi[1]);
+          const double de = std::hypot(out.err[0], out.err[1]);
+          d_xi = std::max(d_xi, dx);
+          d_err = std::max(d_err, de);
+          n_over += (std::max(dx, de) > com_step + 1e-4) ? 1 : 0;
+        }
+      };
+
+    // (a) 実測が計画どおりなら、推定 ξ = 計画の ξ (関節の差分で速さを出す)。
+    //     計画の重心は ẋ = ω(ξ − x) の 1 周期のオイラー積分なので、差分で出す速さから
+    //     作る ξ̂ は計画の ξ から「重心の 1 周期の移動量」だけずれる。それを許容にする。
+    //     例外は歩き出しの押し出しから最初の歩へ移る周期で、計画器は ξ を交差点へ閉形式で
+    //     置き直す (5ms 刻みの行き過ぎを増幅させない既存の処理) ので、その 1 周期だけ ξ が跳ぶ
+    for (std::size_t i = 1; i < plan12.size(); ++i) {
+      com_step = std::max(
+        com_step, std::hypot(
+          plan12[i].o.com[0] - plan12[i - 1].o.com[0],
+          plan12[i].o.com[1] - plan12[i - 1].o.com[1]));
+    }
+    check(
+      plan12.back().o.state == rm::rwc::State::IDLE,
+      "[12] の計画は歩いて止まる (最後は IDLE)");
+    rm::DcmParams raw;
+    raw.delay = 0.0;
+    raw.lpf_hz = 0.0;
+    raw.vel_lpf_hz = 0.0;
+    double d_xi = 0.0, d_err = 0.0;
+    int n_over = 0;
+    runLag(raw, 0, d_xi, d_err, n_over);
+    check(
+      n_over <= 2 && d_xi < 0.006 && d_err < 0.006,
+      fmt(
+        "実測が計画どおりなら、推定 ξ は計画の ξ に重なる (最大差 %.2f mm / ずれ %.2f mm。"
+        "計画の重心の 1 周期の移動量 %.2f mm を超えたのは %d 周期 = 歩き出しの置き直し)",
+        d_xi * 1000.0, d_err * 1000.0, com_step * 1000.0, n_over));
+
+    // (d) 80ms 遅れて付いてくる実測: delay 0 ではずれに見え、delay 0.08 で合わせれば消える
+    double d_xi_lag = 0.0, d_err0 = 0.0, d_err8 = 0.0;
+    int n0 = 0, n8 = 0;
+    runLag(raw, 16, d_xi_lag, d_err0, n0);
+    rm::DcmParams lag8 = raw;
+    lag8.delay = 0.08;
+    runLag(lag8, 16, d_xi_lag, d_err8, n8);
+    check(
+      d_err0 > 0.015 && n8 <= 2 && d_err8 < 0.006,
+      fmt(
+        "実測が 80ms 遅れて付いてくると、delay 0 ではずれ最大 %.1f mm。delay 0.08 で"
+        " 遅らせた計画と比べれば %.2f mm (遅れて付いてくるだけなら踏み出さない)",
+        d_err0 * 1000.0, d_err8 * 1000.0));
+
+    // (b)(c) 胴体の傾き・角速度の向き (立位。両足半々)
+    {
+      rm::DcmEstimator est;
+      est.configure(om12, off12, 0.0);
+      rm::DcmParams prm = raw;
+      prm.joint_vel = false;
+      est.setParams(prm);
+      const rm::rwc::WalkOutputs & o0 = plan12[0].o;
+      rm::Attitude a = flat;
+      a.pitch = 0.05;
+      const auto fwd = est.update(input12(0, 0, &a));
+      a.pitch = 0.0;
+      a.roll = 0.05;
+      const auto rgt = est.update(input12(0, 0, &a));
+      a.roll = 0.0;
+      a.gyro[1] = 0.5;
+      const auto wy = est.update(input12(0, 0, &a));
+      a.gyro[1] = 0.0;
+      a.gyro[0] = 0.5;
+      const auto wx = est.update(input12(0, 0, &a));
+      const double dz = 0.280 * std::sin(0.05);
+      check(
+        std::abs(fwd.com[0] - o0.com[0] - dz) < 1e-9 && std::abs(fwd.com[1] - o0.com[1]) < 1e-9 &&
+        std::abs(rgt.com[1] - o0.com[1] + dz) < 1e-9 && std::abs(rgt.com[0] - o0.com[0]) < 1e-9,
+        fmt(
+          "前へ 0.05rad 倒れると重心は前へ %+.1f mm、右へ倒れると左右 %+.1f mm (0.28 sin 0.05 = %.1f)",
+          (fwd.com[0] - o0.com[0]) * 1000.0, (rgt.com[1] - o0.com[1]) * 1000.0, dz * 1000.0));
+      check(
+        std::abs(wy.vel_rot[0] - 0.14) < 1e-9 && std::abs(wy.vel_rot[1]) < 1e-9 &&
+        std::abs(wx.vel_rot[1] + 0.14) < 1e-9 && std::abs(wx.vel_rot[0]) < 1e-9,
+        fmt(
+          "ピッチの角速度 +0.5rad/s で前へ %+.3f m/s、ロール +0.5rad/s で左右 %+.3f m/s "
+          "(高さ 0.28m x 0.5)", wy.vel_rot[0], wx.vel_rot[1]));
+    }
+
+    // (e) ゲイン・出す条件・上限。胴体を前へ 0.02rad 倒したまま歩く (ずれ ≈ 5.6mm 前)
+    {
+      auto runTilt = [&](const rm::DcmParams & prm, rm::DcmEstimator::Output & in_step,
+        rm::DcmEstimator::Output & last, bool drop_imu_at_end) {
+          rm::DcmEstimator est;
+          est.configure(om12, off12, 0.0);
+          est.setParams(prm);
+          rm::Attitude a = flat;
+          a.pitch = 0.02;
+          bool got = false;
+          int step_ticks = 0;
+          for (std::size_t i = 0; i < plan12.size(); ++i) {
+            const bool drop = drop_imu_at_end && step_ticks > 40;
+            const auto & out = est.update(input12(i, i, drop ? nullptr : &a));
+            if (plan12[i].o.state == rm::rwc::State::STEP) {++step_ticks;}
+            if (!got && step_ticks == 40) {
+              in_step = out;
+              got = true;
+            }
+            last = out;
+          }
+        };
+      rm::DcmParams g1 = raw;
+      g1.joint_vel = false;       // 傾き一定のずれだけを見る
+      g1.gain[0] = g1.gain[1] = 1.0;
+      rm::DcmEstimator::Output s1, e1, s0, e0, sc, ec, sd, ed;
+      runTilt(g1, s1, e1, false);
+      const double expect = s1.err[0] * std::exp(om12 * dt12);
+      check(
+        s1.active && std::abs(s1.fb[0] - expect) < 1e-9 && std::abs(s1.fb[0]) > 0.004,
+        fmt(
+          "gain 1 の STEP では xi_fb = ずれ x e^{ω(τ+dt)} (%.2f mm。ずれ %.2f mm)",
+          s1.fb[0] * 1000.0, s1.err[0] * 1000.0));
+      check(
+        !e1.active && e1.fb[0] == 0.0 && e1.fb[1] == 0.0,
+        "止まったら (STEP 以外) 補正は 0 へ戻る");
+      rm::DcmParams g0 = g1;
+      g0.gain[0] = g0.gain[1] = 0.0;
+      runTilt(g0, s0, e0, false);
+      check(
+        !s0.active && s0.fb[0] == 0.0 && s0.valid && std::abs(s0.err[0] - s1.err[0]) < 1e-12,
+        "gain 0 (既定) では推定とずれは出すが、補正は 0 のまま");
+      rm::DcmParams gc = g1;
+      gc.fb_max = 0.003;
+      runTilt(gc, sc, ec, false);
+      check(std::abs(sc.fb[0] - 0.003) < 1e-12, fmt("fb_max で頭打ち (%.2f mm)", sc.fb[0] * 1000.0));
+      rm::DcmParams gd = g1;
+      runTilt(gd, sd, ed, true);
+      check(
+        !ed.valid && ed.fb[0] == 0.0,
+        "IMU が来なくなったら推定をやめ、補正は fb_rate で 0 へ戻る");
+    }
+
+    // (g) 着地の付け直し: 計画の ξ が J だけ跳び、xi_shift も J 増えた周期から、
+    //     遅らせた計画の ξ にも J が乗る (delay の間、同じずれを二重に数えない)
+    {
+      rm::DcmEstimator est;
+      est.configure(om12, off12, 0.0);
+      rm::DcmParams prm = raw;
+      prm.joint_vel = false;
+      prm.delay = 0.08;
+      est.setParams(prm);
+      std::size_t k0 = 0;
+      while (k0 < plan12.size() &&
+        !(plan12[k0].o.state == rm::rwc::State::STEP && plan12[k0].o.support != 0))
+      {
+        ++k0;
+      }
+      rm::rwc::WalkOutputs o = plan12[k0].o;    // 片足支持の 1 周期を止めて使う
+      rm::BodyPose m = plan12[k0].meas;
+      rm::DcmEstimator::Input in = input12(k0, k0, &flat);
+      in.walk = &o;
+      in.meas = &m;
+      const rm::rwc::Vec2 xi0 = o.xi;
+      double before = 0.0, after = 0.0;
+      for (int i = 0; i < 60; ++i) {
+        // 実機の ξ̂ = 計画の重心 (傾きも速さも無い)。計画の ξ はそれより J だけ手前
+        const auto & out0 = est.update(in);
+        if (i == 30) {
+          before = out0.err[1];
+          // 付け直し: 計画の ξ を実機へ寄せ、xi_shift に同じ量を積む
+          const double j = out0.xi[1] - xi0[1];
+          o.xi[1] = xi0[1] + j;
+          o.xi_shift[1] = j;
+        }
+        if (i == 31) {after = est.output().err[1];}
+      }
+      check(
+        std::abs(before) > 0.005 && std::abs(after) < 1e-9,
+        fmt(
+          "付け直した次の周期にずれは 0 (前 %.2f mm -> %.2g mm)。delay 0.08 の間も二重に数えない",
+          before * 1000.0, after * 1000.0));
     }
   }
 

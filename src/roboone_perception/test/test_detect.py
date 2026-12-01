@@ -268,6 +268,55 @@ def test_label_components_matches_a_reference():
             assert _same_partition(got, want, m)
 
 
+def _bfs_voxels(vox, shape):
+    """26 近傍の連結成分を素朴な BFS で数える参照実装 (ボクセル版)。"""
+    pos = {tuple(v): i for i, v in enumerate(map(tuple, vox))}
+    lab = [0] * len(vox)
+    n = 0
+    for i in range(len(vox)):
+        if lab[i]:
+            continue
+        n += 1
+        lab[i] = n
+        stack = [i]
+        while stack:
+            c = vox[stack.pop()]
+            for du in (-1, 0, 1):
+                for dv in (-1, 0, 1):
+                    for dw in (-1, 0, 1):
+                        j = pos.get((c[0] + du, c[1] + dv, c[2] + dw))
+                        if j is not None and not lab[j]:
+                            lab[j] = n
+                            stack.append(j)
+    return lab, n
+
+
+def test_label_voxels_matches_a_reference():
+    """ボクセルの 26 近傍ラベリングを、素朴な総当たりと突き合わせる。
+
+    2026-09-26 に中身を書き直した（向きごとに座標を作って searchsorted →
+    「通し番号に定数を足して引き表を見る」）。実 bag のボクセル集合で
+    平均 30% / p95 25% 速くなったが、**分け方が変わっていないこと**が要る。
+    引き表は使い回すので、**使い終わりに -1 へ戻っていること**も見る。
+    """
+    rng = np.random.default_rng(11)
+    for _ in range(25):
+        shape = (int(rng.integers(3, 12)), int(rng.integers(3, 12)),
+                 int(rng.integers(2, 8)))
+        total = shape[0] * shape[1] * shape[2]
+        flat = rng.choice(total, int(rng.integers(1, max(2, total // 2))),
+                          replace=False)
+        vox = np.stack([flat // (shape[1] * shape[2]),
+                        (flat // shape[2]) % shape[1], flat % shape[2]], axis=1)
+        got, n_got = g.label_voxels(vox, shape)
+        want, n_want = _bfs_voxels(vox.tolist(), shape)
+        assert n_got == n_want
+        seen = {}
+        for a, b in zip(got.tolist(), want):
+            assert seen.setdefault(a, b) == b
+    assert all((t == -1).all() for t in g._LOOKUP.values()), '引き表が戻っていない'
+
+
 def test_cell_size_does_not_move_the_physical_thresholds():
     """セルの大きさを変えても、セル数で効く門の**物理的な意味**が動かないこと。
 

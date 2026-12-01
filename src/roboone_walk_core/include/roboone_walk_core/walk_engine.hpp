@@ -7,8 +7,9 @@
 //
 // Python 版と同じく:
 //   * 世界座標 (初期立位の骨盤直下が原点、x 前・y 左)。回転なしの平行移動のみ
-//   * 時計も乱数も持たず update(vx, vy, dt) の入力列だけで決定的
-//   * IMU・推定なしの純フィードフォワード (ξ は常に計画値)
+//   * 時計も乱数も持たず update(sx, sy, dt) の入力列だけで決定的。**sx, sy は歩幅 [m/歩]**
+//   * 推定 ξ による踏み出し補正は入力 xi_fb で受ける (engine.py の docstring)。
+//     xi_fb = (0, 0) なら純フィードフォワードで、数値は従来と変わらない
 #ifndef ROBOONE_WALK_CORE__WALK_ENGINE_HPP_
 #define ROBOONE_WALK_CORE__WALK_ENGINE_HPP_
 
@@ -121,7 +122,7 @@ struct WalkOutputs
   int support = 0;                // +1 左足支持 / -1 右足支持 / 0 両足
   bool double_support = false;    // 歩の頭 (または停止) の両足支持で ZMP を移している最中か
   double ds_elapsed = 0.0;        // その両足支持の経過時間 [s] (両足支持でなければ 0)
-  Vec2 v{0.0, 0.0};               // 整形後の指令
+  Vec2 step{0.0, 0.0};            // 整形後の歩幅指令 [m/歩]
   Vec2 xi{0.0, 0.0};              // DCM ξ
   Vec2 com{0.0, 0.0};             // 重心 x_C (水平成分)
   Vec2 zmp{0.0, 0.0};             // ZMP 参照 p
@@ -136,6 +137,9 @@ struct WalkOutputs
   std::optional<ClampBox> clamp_box;
   bool locked = false;
   bool stopping = false;          // 停止シーケンス中 (prep または stop の歩)
+  // 着地のたびに計画の ξ を推定へ付け直した量の累計 [m] (xi_fb の足し込み)。
+  // 推定器が遅らせた計画の ξ と比べるとき、付け直しぶんをずらすのに使う
+  Vec2 xi_shift{0.0, 0.0};
 
   // 骨盤水平座標系 {L} での足先目標 (IK 接続用)
   Vec3 left_foot_in_pelvis() const
@@ -154,7 +158,7 @@ struct StepRecord
   double t_start = 0.0;
   int support = 0;
   std::string mode;               // "walk" / "prep" / "stop"
-  Vec2 v{0.0, 0.0};
+  Vec2 step{0.0, 0.0};            // 整形後の歩幅指令 [m/歩]
   Vec2 p_support{0.0, 0.0};
   std::optional<Vec2> p_nom;
   std::optional<Vec2> p_land;
@@ -178,7 +182,7 @@ public:
     t_ = 0.0;
     state_ = State::IDLE;
     step_idx_ = 0;
-    v_ = {0.0, 0.0};
+    step_ = {0.0, 0.0};
     foot_left_ = {0.0, +w2};
     foot_right_ = {0.0, -w2};
     sup_ = LEFT;
@@ -198,6 +202,9 @@ public:
     locked_ = false;
     stopping_ = false;
     stop_prep_ = false;
+    step_mode_ = "walk";
+    xi_fb_ = {0.0, 0.0};
+    xi_shift_ = {0.0, 0.0};
     in_ds_ = false;
     ds_t_ = 0.0;
     ds_from_ = {0.0, 0.0};
@@ -206,10 +213,16 @@ public:
     steps_.clear();
   }
 
-  WalkOutputs update(double vx_cmd, double vy_cmd, double dt, bool estop = false)
+  /// 1 周期進める。sx_cmd, sy_cmd は歩幅 [m/歩] (前 +x / 左 +y)。
+  /// xi_fb は推定 ξ と計画 ξ のずれにゲインを掛けたもの [m] (engine.py の docstring)。
+  /// (0, 0) なら純フィードフォワード。
+  WalkOutputs update(
+    double sx_cmd, double sy_cmd, double dt, bool estop = false,
+    const Vec2 & xi_fb = Vec2{0.0, 0.0})
   {
     t_ += dt;
-    shape_cmd(vx_cmd, vy_cmd, dt);
+    xi_fb_ = xi_fb;
+    shape_cmd(sx_cmd, sy_cmd, dt);
 
     if (estop) {
       state_ = State::ESTOP;
@@ -232,14 +245,14 @@ public:
 
   /// 歩き出し・歩き続けのしきい値だけを差し替える（足踏みの包み用）。
   /// **幾何には一切触らない**ので、入れ切りしても軌道は跳ばない。負の値を入れると
-  /// 「指令がどれだけ小さくても歩き続ける」= その場で歩を踏み続ける（歩幅は v·T の
+  /// 「指令がどれだけ小さくても歩き続ける」= その場で歩を踏み続ける（歩幅は指令の
   /// ままなので指令 0 で 0）。Python 版と JS 版は同じことを self.p / this.p の
   /// 差し替えでやっている（roboone_viz/record.py の MarchWalkEngine、
   /// template.html の MarchWalkEngineJS）。使うのは roboone_motion の WalkPlanner。
   void setStartStopEps(double start_eps, double stop_eps)
   {
-    p_.v_start_eps = start_eps;
-    p_.v_stop_eps = stop_eps;
+    p_.step_start_eps = start_eps;
+    p_.step_stop_eps = stop_eps;
   }
   const std::vector<StepRecord> & steps() const { return steps_; }
 
@@ -248,18 +261,19 @@ private:
   const Vec2 & foot(int side) const { return side == LEFT ? foot_left_ : foot_right_; }
 
   // ------------------------------------------------------------ 指令の整形
-  void shape_cmd(double vx, double vy, double dt)
+  void shape_cmd(double sx, double sy, double dt)
   {
-    vx = detail::clamp(vx, -p_.v_max[0], p_.v_max[0]);
-    vy = detail::clamp(vy, -p_.v_max[1], p_.v_max[1]);
-    const double s = std::hypot(vx / p_.v_max[0], vy / p_.v_max[1]);
+    sx = detail::clamp(sx, -p_.step_max[0], p_.step_max[0]);
+    sy = detail::clamp(sy, -p_.step_max[1], p_.step_max[1]);
+    const double s = std::hypot(sx / p_.step_max[0], sy / p_.step_max[1]);
     if (s > 1.0) {
-      vx /= s;
-      vy /= s;
+      sx /= s;
+      sy /= s;
     }
-    const double vin[2] = {vx, vy};
+    const double in[2] = {sx, sy};
     for (int k = 0; k < 2; ++k) {
-      v_[k] += detail::clamp(vin[k] - v_[k], -p_.a_max[k] * dt, p_.a_max[k] * dt);
+      step_[k] += detail::clamp(
+        in[k] - step_[k], -p_.step_rate[k] * dt, p_.step_rate[k] * dt);
     }
   }
 
@@ -267,8 +281,8 @@ private:
   // 戻り値: (p_nom, b_here, b_next)
   void step_params(Vec2 & p_nom, Vec2 & b_here, Vec2 & b_next) const
   {
-    const double lx = v_[0] * p_.t_step;
-    const double ly = v_[1] * p_.t_step;
+    const double lx = step_[0];   // 歩幅 (文書は L = v·T)
+    const double ly = step_[1];
     const double w = p_.foot_spacing;
     const int s_next = -sup_;
     const Vec2 & ps = foot(sup_);
@@ -286,8 +300,8 @@ private:
   // ds_time > 0 版 (engine.py _step_params_ds 参照)。戻り値: (p_nom, c_next, c_after)
   void step_params_ds(Vec2 & p_nom, Vec2 & c_next, Vec2 & c_after) const
   {
-    const double lx = v_[0] * p_.t_step;
-    const double ly = v_[1] * p_.t_step;
+    const double lx = step_[0];
+    const double ly = step_[1];
     const double w = p_.foot_spacing;
     const int s_next = -sup_;
     const Vec2 & ps = foot(sup_);
@@ -319,9 +333,11 @@ private:
     return {detail::clamp(raw[0], xmin, xmax), detail::clamp(raw[1], ymin, ymax)};
   }
 
-  Vec2 predict_xi_eos() const
+  // fb = true なら計画の ξ に推定のずれ xi_fb_ を足してから進める (文書式 48)
+  Vec2 predict_xi_eos(bool fb = false) const
   {
     const Vec2 & ps = foot(sup_);
+    const Vec2 f = fb ? xi_fb_ : Vec2{0.0, 0.0};
     if (in_ds_) {
       // 両足支持の残りを閉形式で進めてから、単脚支持 Ts を丸ごと進める
       const double w = p_.omega();
@@ -329,13 +345,13 @@ private:
       Vec2 out;
       for (int k = 0; k < 2; ++k) {
         const double v = ds_rate_[k] / w;
-        const double rel_d = v + (xi_[k] - zmp_[k] - v) * e_rem;
+        const double rel_d = v + (xi_[k] + f[k] - zmp_[k] - v) * e_rem;
         out[k] = ps[k] + rel_d * p_.e_wt();
       }
       return out;
     }
     const double e = std::exp(p_.omega() * (p_.t_step - t_local_));
-    return {ps[0] + (xi_[0] - ps[0]) * e, ps[1] + (xi_[1] - ps[1]) * e};
+    return {ps[0] + (xi_[0] + f[0] - ps[0]) * e, ps[1] + (xi_[1] + f[1] - ps[1]) * e};
   }
 
   void update_landing()
@@ -344,7 +360,7 @@ private:
       // 次の歩の終わりで定常解に戻る着地点 (engine.py _update_landing 参照)
       Vec2 p_nom, c_next, c_after;
       step_params_ds(p_nom, c_next, c_after);
-      const Vec2 xi_eos = predict_xi_eos();
+      const Vec2 xi_eos = predict_xi_eos(true);
       const DsConsts c = p_.ds_consts();
       const Vec2 & s = foot(sup_);
       const double g = p_.k_dcm * c.ed / c.kappa;
@@ -360,7 +376,7 @@ private:
     }
     Vec2 p_nom, b_here, b;
     step_params(p_nom, b_here, b);
-    const Vec2 xi_eos = predict_xi_eos();
+    const Vec2 xi_eos = predict_xi_eos(true);
     Vec2 raw;
     for (int k = 0; k < 2; ++k) {
       raw[k] = p_nom[k] + p_.k_dcm * (xi_eos[k] - (p_nom[k] + b[k]));
@@ -440,7 +456,7 @@ private:
     const int swing = -sup_;
     swing_r0_ = foot(swing);
     swing_z_ = 0.0;
-    const bool v_small = std::hypot(v_[0], v_[1]) < p_.v_stop_eps;
+    const bool v_small = std::hypot(step_[0], step_[1]) < p_.step_stop_eps;
     std::string mode;
     if (stop_prep_) {
       // 準備歩の次 = 足を揃える最後の歩。指令が復活しても完了させる
@@ -460,12 +476,13 @@ private:
       stopping_ = false;
       update_landing();
     }
+    step_mode_ = mode;
     StepRecord r;
     r.step_idx = step_idx_;
     r.t_start = t_;
     r.support = sup_;
     r.mode = mode;
-    r.v = v_;
+    r.step = step_;
     r.p_support = foot(sup_);
     steps_.push_back(r);
   }
@@ -561,7 +578,7 @@ private:
     xi_eos_.reset();
     clamp_box_.reset();
     stopping_ = false;
-    if (std::hypot(v_[0], v_[1]) >= p_.v_start_eps) {
+    if (std::hypot(step_[0], step_[1]) >= p_.step_start_eps) {
       enter_start();
     }
   }
@@ -569,9 +586,9 @@ private:
   void enter_start()
   {
     // 横移動があるときは進行方向側の足から踏み出す (engine.py _enter_start 参照)
-    const double vy = v_[1];
-    if (std::abs(vy) > 1e-6) {
-      sup_ = vy > 0 ? RIGHT : LEFT;
+    const double sy = step_[1];
+    if (std::abs(sy) > 1e-6) {
+      sup_ = sy > 0 ? RIGHT : LEFT;
     } else {
       sup_ = LEFT;
     }
@@ -629,7 +646,7 @@ private:
       }
     } else if (t_local_ > p_.start_pushoff_max) {
       state_ = State::STOP;        // 押し出し切れず。静かに立位へ戻す
-    } else if (std::hypot(v_[0], v_[1]) < p_.v_stop_eps) {
+    } else if (std::hypot(step_[0], step_[1]) < p_.step_stop_eps) {
       state_ = State::STOP;        // 押し出し中に指令が消えた
     }
   }
@@ -675,6 +692,15 @@ private:
     finish_step_record();
     foot(swing) = *p_land_;
     swing_z_ = 0.0;
+    if (step_mode_ == "walk") {
+      // 計画の ξ を推定へ付け直す (engine.py の docstring)。着地点は同じずれを見込んで
+      // 決めてあるので、新しい支持足から見た ξ が名目に戻る
+      for (int k = 0; k < 2; ++k) {
+        xi_[k] += xi_fb_[k];
+        xi_shift_[k] += xi_fb_[k];
+      }
+    }
+    xi_fb_ = {0.0, 0.0};           // この周期の残り (次の歩の着地点) で二度使わない
     if (stopping_) {
       state_ = State::STOP;
       p_nom_.reset();
@@ -706,7 +732,7 @@ private:
     if (dist > p_.stop_outside_eps) {
       // 収束できない。ξ に近い側を支持足にしてもう 1 歩 (計画では通常来ない)
       sup_ = nearer_foot(xi_);
-      v_ = {0.0, 0.0};
+      step_ = {0.0, 0.0};
       enter_step();
       return;
     }
@@ -761,7 +787,7 @@ private:
     o.support = (in_step && !in_ds) ? sup_ : 0;
     o.double_support = in_ds;
     o.ds_elapsed = in_ds ? ds_t_ : 0.0;
-    o.v = v_;
+    o.step = step_;
     o.xi = xi_;
     o.com = com_;
     o.zmp = zmp_;
@@ -777,6 +803,7 @@ private:
     o.clamp_box = clamp_box_;
     o.locked = locked_;
     o.stopping = stopping_ || stop_prep_;
+    o.xi_shift = xi_shift_;
     return o;
   }
 
@@ -784,7 +811,7 @@ private:
   double t_ = 0.0;
   State state_ = State::IDLE;
   int step_idx_ = 0;
-  Vec2 v_{0.0, 0.0};
+  Vec2 step_{0.0, 0.0};           //!< 整形後の歩幅指令 [m/歩]
   Vec2 foot_left_{0.0, 0.0};
   Vec2 foot_right_{0.0, 0.0};
   int sup_ = LEFT;
@@ -804,6 +831,9 @@ private:
   bool locked_ = false;
   bool stopping_ = false;
   bool stop_prep_ = false;
+  std::string step_mode_ = "walk";   //!< いまの歩のモード ("walk" / "prep" / "stop")
+  Vec2 xi_fb_{0.0, 0.0};           //!< 推定 ξ のずれ (update() の引数を周期ごとに入れ直す)
+  Vec2 xi_shift_{0.0, 0.0};        //!< 着地で計画の ξ を付け直した量の累計
   // 両足支持 (ds_time > 0)
   bool in_ds_ = false;
   double ds_t_ = 0.0;

@@ -12,6 +12,9 @@
     # IMU だけ（motion ノードの安定化用。深度も点群も出さない）
     ros2 launch realsense_bringup realsense.launch.py enable_depth:=false
 
+    # IMU の見張りを外す（ノードを直に上げる。IMU が途絶えても上げ直さない）
+    ros2 launch realsense_bringup realsense.launch.py imu_watchdog:=false
+
 出るトピック（docs/ros-architecture.md のトピック表に合わせてある）:
     /camera/imu                        sensor_msgs/Imu          200Hz  → motion（安定化）
     /camera/depth/color/points         sensor_msgs/PointCloud2   30Hz  → rviz など
@@ -20,14 +23,22 @@
 
 パラメータの中身は config/realsense.yaml。この launch はストリームの ON/OFF と、
 そこから決まる値（点群のテクスチャ元・フレーム同期）だけを面倒みる。
+
+IMU を出すときは realsense2_camera_node を直には上げず、見張り (rs_watchdog) の子として
+上げる。倒れた衝撃で USB がリセットされると、ノードはエラーも出さずに IMU だけを
+出さなくなる（README「倒れると IMU が戻らない」）。見張りは /camera/imu が
+imu_stale_timeout 秒来なければノードを落とし、initial_reset 付きで上げ直す。
+上げ直しの 10〜15 s は depth も止まる。
 """
 import os
+import tempfile
 
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import get_package_prefix, get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+import yaml
 
 # ROS2 の起動引数は文字列で来るので、bool として解釈しなおす
 _TRUE = ("true", "1", "yes", "on")
@@ -50,6 +61,27 @@ _PC_TEXTURE_COLOR = 2
 # 実際の名前は起動中に `ros2 param list /camera | grep point` で確認できる。
 # x86 のビルドでは "pointcloud"、GPU 加速(GLSL)版では別名になる。
 _PC_PREFIX_DEFAULT = "pointcloud__neon_"
+
+
+def _params_file(params):
+    """パラメータの dict を ROS のパラメータファイルに書き、そのパスを返す。
+
+    見張りの子として上げるときは launch_ros の Node を通らないので、Node がやっている
+    一時ファイルへの書き出しを自前でやる。名前の '.' はネストに直す（config/realsense.yaml
+    と同じ書き方）。値の型は yaml.safe_dump が保つ（serial_no の数字列は引用符付きで
+    文字列のまま残る）。
+    """
+    tree = {}
+    for name, value in params.items():
+        node = tree
+        *parents, leaf = name.split(".")
+        for key in parents:
+            node = node.setdefault(key, {})
+        node[leaf] = value
+    with tempfile.NamedTemporaryFile(
+            "w", prefix="rs_params_", suffix=".yaml", delete=False) as f:
+        yaml.safe_dump({"/**": {"ros__parameters": tree}}, f, allow_unicode=True)
+        return f.name
 
 
 def launch_setup(context, *args, **kwargs):
@@ -123,6 +155,35 @@ def launch_setup(context, *args, **kwargs):
     config = os.path.join(
         get_package_share_directory("realsense_bringup"), "config", "realsense.yaml")
 
+    # IMU を出すなら見張りの子として上げる（冒頭の docstring）。IMU を出さない構成では
+    # 見張る物が無いので直に上げる
+    if enable_imu and flag("imu_watchdog"):
+        ns = arg("camera_namespace").strip("/")
+        name = arg("camera_name")
+        imu_topic = "/" + "/".join(x for x in (ns, name, "imu") if x)
+        # __ns は空でも "/" を必ず渡す。渡さないと realsense-ros の既定の名前空間
+        # (/camera) が付き、トピックが /camera/camera/imu になる（Node は常に渡している）
+        child = [
+            os.path.join(get_package_prefix("realsense2_camera"),
+                         "lib", "realsense2_camera", "realsense2_camera_node"),
+            "--ros-args", "-r", "__node:=" + name, "-r", "__ns:=/" + ns]
+        # 後勝ち: yaml を土台にして、この launch が決めた ON/OFF で上書きする
+        child += ["--params-file", config, "--params-file", _params_file(params),
+                  "--log-level", arg("log_level")]
+        watchdog = [
+            os.path.join(get_package_prefix("realsense_bringup"),
+                         "lib", "realsense_bringup", "rs_watchdog"),
+            "--imu-topic", imu_topic, "--stale", arg("imu_stale_timeout"),
+            "--ros-args", "-r", "__node:=" + name + "_watchdog", "-r", "__ns:=/" + ns]
+        return [
+            ExecuteProcess(
+                cmd=watchdog + ["--"] + child,
+                name=name + "_watchdog",
+                output="screen",
+                emulate_tty=True,
+            ),
+        ]
+
     return [
         Node(
             package="realsense2_camera",
@@ -171,6 +232,12 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "depth_profile", default_value="",
             description="深度のプロファイル（例 848x480x15）。空なら config/realsense.yaml のまま"),
+        DeclareLaunchArgument(
+            "imu_watchdog", default_value="true",
+            description="IMU が途絶えたら RealSense のノードを上げ直す（enable_imu:=true のときだけ効く）"),
+        DeclareLaunchArgument(
+            "imu_stale_timeout", default_value="2.0",
+            description="IMU がこれだけ来なければ上げ直す [s]。瞬断（0.1〜0.3 s）では上げ直さない長さ"),
         DeclareLaunchArgument(
             "log_level", default_value="info",
             description="[DEBUG|INFO|WARN|ERROR|FATAL]"),

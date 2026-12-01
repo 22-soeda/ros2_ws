@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -120,6 +122,29 @@ bool MotionLibrary::load(const std::string & path, const ServoMap & map, std::st
     m.return_home = mn["return_home"] ? mn["return_home"].as<bool>() : def_return;
     m.return_time = mn["return_time"] ? mn["return_time"].as<double>() : def_time;
 
+    // 狙い (ヘッダ「狙いを付ける技」)。軸名を間違えたら狙いだけ捨てて技は残す
+    if (mn["aim"]) {
+      const YAML::Node & an = mn["aim"];
+      if (!an.IsMap() || !an["axis"]) {
+        err = path + ": 技 \"" + m.name + "\" の aim: は {axis: R7, default: deg, limit: deg}";
+        return false;
+      }
+      m.aim_axis = an["axis"].as<std::string>();
+      m.aim_default = an["default"] ? an["default"].as<double>() : 0.0;
+      m.aim_limit = an["limit"] ? an["limit"].as<double>() : 45.0;
+      if (!(m.aim_limit > 0.0) || !std::isfinite(m.aim_default)) {
+        err = path + ": 技 \"" + m.name + "\" の aim: の limit は正、default は有限の角度";
+        return false;
+      }
+      m.aim_arm = map.arm_index(m.aim_axis);
+      if (m.aim_arm < 0) {
+        warnings_.push_back(
+          "技 \"" + m.name + "\": 狙いの軸 \"" + m.aim_axis +
+          "\" が無いので狙わない（腕軸の名前で書く。腰のヨーは R7）");
+        m.aim_axis.clear();
+      }
+    }
+
     if (!mn["keyframes"] || !mn["keyframes"].IsSequence() || mn["keyframes"].size() == 0) {
       err = path + ": 技 \"" + m.name + "\" に keyframes: が無い（1 枚以上要る）";
       return false;
@@ -207,6 +232,55 @@ const Motion * MotionLibrary::find(const std::string & name) const
     if (m.name == name) {return &m;}
   }
   return nullptr;
+}
+
+bool parseMotionRequest(
+  const std::string & req, std::string & name, bool & has_aim, double & aim_deg)
+{
+  const std::size_t at = req.find('@');
+  has_aim = false;
+  aim_deg = 0.0;
+  if (at == std::string::npos) {
+    name = req;
+    return true;
+  }
+  name = req.substr(0, at);
+  const std::string num = req.substr(at + 1);
+  if (num.empty()) {return false;}
+  char * end = nullptr;
+  const double v = std::strtod(num.c_str(), &end);
+  if (end == num.c_str() || *end != '\0' || !std::isfinite(v)) {return false;}
+  has_aim = true;
+  aim_deg = v;
+  return true;
+}
+
+double aimMotion(
+  const Motion & m, bool has_aim, double aim_deg, Motion & out, std::string & note)
+{
+  out = m;
+  note.clear();
+  if (!m.aimable()) {return 0.0;}
+  double aim = has_aim ? aim_deg : m.aim_default;
+  if (aim > m.aim_limit || aim < -m.aim_limit) {
+    const double clamped = aim > 0.0 ? m.aim_limit : -m.aim_limit;
+    char buf[160];
+    std::snprintf(
+      buf, sizeof(buf), "狙い %+.1f deg は上限 ±%.0f deg を超えるので %+.1f deg に丸めた",
+      aim, m.aim_limit, clamped);
+    note = buf;
+    aim = clamped;
+  }
+  // 書かなかった枚は直前の差を引き継ぐ。1 枚目より前の差は 0（狙いの向き）
+  const std::size_t k = static_cast<std::size_t>(m.aim_arm);
+  double rel = 0.0;
+  for (auto & f : out.frames) {
+    if (k >= f.has_arm.size()) {break;}
+    if (f.has_arm[k]) {rel = f.arm[k];}
+    f.has_arm[k] = 1;
+    f.arm[k] = aim + rel;
+  }
+  return aim;
 }
 
 // ---------------------------------------------------------------------------

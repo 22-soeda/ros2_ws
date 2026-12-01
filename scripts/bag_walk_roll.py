@@ -111,10 +111,11 @@ def summary(rows, cmds):
         after = [abs(s['roll']) * R2D for t, s in rows if tb < t < tb + 2.0]
         ur = max(abs(s['u_roll']) * R2D for _, s in rows[a:b + 1])
         c = [x for x in cmds if ta <= x[0] <= tb]
+        # /cmd_walk の linear.x / y は 2026-09-26 から歩幅 [m/歩] (それまでの bag は速度 [m/s])
         vx = max((abs(x[1]) for x in c), default=0.0)
         vy = max((abs(x[2]) for x in c), default=0.0)
         print(f'歩行 {ta:8.2f}-{tb:8.2f}s ({tb - ta:5.1f}s) {len(steps):2d} 歩  '
-              f'|vx|≤{vx:.2f} |vy|≤{vy:.2f}  |roll| 最大 {max(roll):5.1f}° '
+              f'指令 |x|≤{vx:.3f} |y|≤{vy:.3f}  |roll| 最大 {max(roll):5.1f}° '
               f'停止後 2s {max(after, default=0.0):5.1f}°  |u_roll| 最大 {ur:4.1f}°')
         if steps:
             print('    遊脚側への傾き [deg] 歩ごと: ' + ' '.join(f'{v:+.0f}' for v in steps))

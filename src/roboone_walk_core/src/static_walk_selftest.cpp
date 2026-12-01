@@ -33,29 +33,29 @@ struct Profile
   Cmd cmd;
 };
 
-static Cmd stopAfter(double t_stop, double vx, double vy)
+static Cmd stopAfter(double t_stop, double sx, double sy)
 {
   return [=](double t) {
-           return (t >= 0.5 && t < t_stop) ? Vec2{vx, vy} : Vec2{0.0, 0.0};
+           return (t >= 0.5 && t < t_stop) ? Vec2{sx, sy} : Vec2{0.0, 0.0};
          };
 }
 
 static std::vector<Profile> profiles()
 {
   return {
-    {"fwd", stopAfter(9.0, 0.10, 0.0)},
-    {"back", stopAfter(9.0, -0.10, 0.0)},
-    {"left", stopAfter(9.0, 0.0, 0.04)},
-    {"right", stopAfter(9.0, 0.0, -0.04)},
-    {"diag", stopAfter(9.0, 0.08, -0.025)},
-    {"diag_back", stopAfter(9.0, -0.08, 0.025)},
+    {"fwd", stopAfter(9.0, 0.06, 0.0)},
+    {"back", stopAfter(9.0, -0.06, 0.0)},
+    {"left", stopAfter(9.0, 0.0, 0.024)},
+    {"right", stopAfter(9.0, 0.0, -0.024)},
+    {"diag", stopAfter(9.0, 0.048, -0.015)},
+    {"diag_back", stopAfter(9.0, -0.048, 0.015)},
     {"rev", [](double t) {
-        if (t >= 0.5 && t < 7.0) {return Vec2{0.10, 0.0};}
-        return t < 14.0 && t >= 7.0 ? Vec2{-0.10, 0.0} : Vec2{0.0, 0.0};
+        if (t >= 0.5 && t < 7.0) {return Vec2{0.06, 0.0};}
+        return t < 14.0 && t >= 7.0 ? Vec2{-0.06, 0.0} : Vec2{0.0, 0.0};
       }},
     {"stick", [](double t) {
         if (t < 0.5 || t >= 24.0) {return Vec2{0.0, 0.0};}
-        return Vec2{0.10 * std::sin(0.37 * t), 0.04 * std::cos(0.23 * t)};
+        return Vec2{0.06 * std::sin(0.37 * t), 0.024 * std::cos(0.23 * t)};
       }},
   };
 }
@@ -160,7 +160,7 @@ static void test_static_stability()
 static void test_stop_anytime()
 {
   const StaticGaitParams p;
-  const double cmds[][2] = {{0.10, 0.0}, {0.08, -0.025}, {0.0, 0.04}};
+  const double cmds[][2] = {{0.06, 0.0}, {0.048, -0.015}, {0.0, 0.024}};
   for (const auto & c : cmds) {
     for (int k = 0; k < 24; ++k) {
       const double t_stop = 0.52 + 0.37 * k;
@@ -169,10 +169,10 @@ static void test_stop_anytime()
       char what[64];
       std::snprintf(what, sizeof(what), "cmd=(%g,%g) t_stop=%.2f", c[0], c[1], t_stop);
       checkStopped(outs.back(), p, what);
-      // 整形後の速度が v_stop_eps を下回ったあとに始まる歩は、足を揃える 1 歩だけ
+      // 整形後の歩幅が step_stop_eps を下回ったあとに始まる歩は、足を揃える 1 歩だけ
       double t_quiet = 1e9;
       for (const auto & o : outs) {
-        if (o.t > t_stop && std::hypot(o.v[0], o.v[1]) < p.v_stop_eps) {
+        if (o.t > t_stop && std::hypot(o.step[0], o.step[1]) < p.step_stop_eps) {
           t_quiet = o.t;
           break;
         }
@@ -195,7 +195,7 @@ static void test_stride_latched()
   StaticWalkEngine e{p};
   const auto outs = run(
     e, [](double t) {
-      return (static_cast<int>(t * 3) % 2 == 0) ? Vec2{0.10, 0.0} : Vec2{-0.10, 0.03};
+      return (static_cast<int>(t * 3) % 2 == 0) ? Vec2{0.06, 0.0} : Vec2{-0.06, 0.018};
     }, 25.0);
   for (std::size_t i = 1; i < outs.size(); ++i) {
     if (outs[i - 1].state == State::SWING && outs[i].state == State::SWING) {
@@ -207,10 +207,10 @@ static void test_stride_latched()
     if (r.mode != "walk") {continue;}
     ++walked;
     const int swing = -r.support;
-    CHECK(std::abs((*r.p_land)[0] - (r.p_support[0] + r.v[0] * p.stride_time)) < 1e-12,
+    CHECK(std::abs((*r.p_land)[0] - (r.p_support[0] + r.step[0])) < 1e-12,
           "step %d x", r.step_idx);
     CHECK(std::abs((*r.p_land)[1] -
-                   (r.p_support[1] + swing * p.foot_spacing + r.v[1] * p.stride_time)) < 1e-12,
+                   (r.p_support[1] + swing * p.foot_spacing + r.step[1])) < 1e-12,
           "step %d y", r.step_idx);
   }
   CHECK(walked >= 5, "walked=%d", walked);
@@ -230,9 +230,9 @@ static void test_deterministic_and_estop()
   }
 
   StaticWalkEngine e;
-  for (int i = 0; i < 600; ++i) {e.update(0.1, 0.0, DT);}
-  const auto o1 = e.update(0.1, 0.0, DT, true);
-  const auto o2 = e.update(0.1, 0.0, DT, false);
+  for (int i = 0; i < 600; ++i) {e.update(0.06, 0.0, DT);}
+  const auto o1 = e.update(0.06, 0.0, DT, true);
+  const auto o2 = e.update(0.06, 0.0, DT, false);
   CHECK(o1.state == State::ESTOP && o2.state == State::ESTOP, "estop latch");
   CHECK(o1.left_foot == o2.left_foot && o1.com == o2.com, "estop freeze");
   e.reset();

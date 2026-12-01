@@ -119,7 +119,13 @@ public:
   void setTargets(int side, std::vector<int16_t> counts);
   /// 今バスへ流している目標。まだ無ければ false（/motion/servo_states 用）。
   bool targets(int side, std::vector<int16_t> & out) const;
-  void states(int side, std::vector<feetech_servo::ServoState> & out) const;
+  /// 最後に読んだ実測。seq / stamp を渡すと、その読み出しの通番（読むたびに 1 増える。
+  /// まだ読んでいなければ 0）と、読み終えた時刻 [s]（steady_clock）も返す。
+  /// 読み出しは read_hz (50Hz) なので、制御周期 (200Hz) では同じ実測が 4 回続く。
+  /// 関節角の差分で速さを出す側（dcm_estimator.hpp）が、新しい実測かどうかと間隔を知るのに使う。
+  void states(
+    int side, std::vector<feetech_servo::ServoState> & out, std::uint64_t * seq = nullptr,
+    double * stamp = nullptr) const;
   /// 電流の区間集計を吸い出して 0 に戻す。
   BankCurrent takeCurrent(int side);
 
@@ -155,6 +161,8 @@ private:
 
   mutable std::mutex st_mtx_[kNumSide];
   std::vector<feetech_servo::ServoState> state_[kNumSide];
+  std::uint64_t state_seq_[kNumSide]{0, 0};     //!< 読み出しの通番（st_mtx_ の中でだけ触る）
+  double state_stamp_[kNumSide]{0.0, 0.0};      //!< 読み終えた時刻 [s]（steady_clock）
   BankCurrent cur_[kNumSide];      //!< st_mtx_ の中でだけ触る
 
   EventQueue ev_;

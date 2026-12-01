@@ -56,6 +56,11 @@ class MatchParams:
     #: しゃがみを含む技のあとに要求される歩数。規則 10.2(l)
     crouch_steps: int = 3
 
+    #: [rad] 攻撃は正面から ±この角度に収める（ユーザ確認 2026-09-26。条番号は未確認）。
+    #: 腰を回して狙う技は、当てる瞬間の腰の向き ψ がこれ（から tune.aim_margin を
+    #: 引いた値）を超えるなら撃たない（aim.py）
+    attack_half_angle: float = math.radians(45.0)
+
 
 @dataclass
 class RobotParams:
@@ -75,7 +80,9 @@ class RobotParams:
     #: [rad] 深度の水平視野の半角 β_fov。これを超えたら見えない
     fov_half: float = math.radians(43.5)
 
-    #: [s] 1 歩の周期。しゃがみ後の「3 歩」を時間で数えるのに使う（gait.yaml の T_step）
+    #: [s] 1 歩の時間。gait.yaml の ds_time + t_step（両足支持 + 片足支持）と揃える。
+    #: しゃがみ後の「3 歩」を時間で数えるのと、/cmd_walk の歩幅 [m/歩] への換算
+    #: （速度 × これ。behavior_node の出口）に使う
     step_period: float = 0.40
 
     #: ENGAGE で出す技の名前。順に出す。/cmd_motion にそのまま載るので、
@@ -84,6 +91,17 @@ class RobotParams:
     techniques: list = field(default_factory=lambda: ['punch_r', 'punch_l'])
     #: 上のうち「しゃがみを含む」もの。規則 10.2(l) の 3 歩の縛りが掛かる
     crouch_techniques: list = field(default_factory=list)
+
+    #: 腰 (ID7) を回して狙う (aim.py)。true の間 ENGAGE は techniques を順に出す代わりに、
+    #: 相手のいる側の腕 (punch_right / punch_left) を選び、当てる瞬間の腰の角度を
+    #: 付けて ``/cmd_motion "punch_r@12.5"`` と出す。motion 側の技に aim: が要る
+    aim: bool = True
+    #: 狙うときに出す右腕・左腕の技の名前（motions.yaml の aim: を持つ技）
+    punch_right: str = 'punch_r'
+    punch_left: str = 'punch_l'
+    #: [m] 腰の軸から肩関節までの横のずれ s。拳の線はこれだけ横を通る。
+    #: !! 未実測 !! 0.10 は「正面 0.3 m の相手に腰 20 deg」になる値 (motions.yaml の既定と同じ)
+    shoulder_offset: float = 0.10
 
     #: [m] リング座標系の初期位置と向き。「はじめ」の時点の自陣コーナー。
     #: 規則の赤青コーナーの運用を確認して置き直すこと（§7 の未確定表）
@@ -172,6 +190,25 @@ class TuneParams:
     #: [s] 技を渡してから再生が始まらないまま諦める時間。motion が名前を
     #: 知らないときに ENGAGE から出られなくなるのを防ぐ
     technique_timeout: float = 1.0
+
+    # --- 狙い (aim.py) -----------------------------------------------------
+    #: [rad] 規則の ±45 deg (match.attack_half_angle) から引く余裕。追跡の誤差と
+    #: 腰のサーボの追従の遅れのぶん。狙う技はこの内側でしか撃たない
+    aim_margin: float = math.radians(5.0)
+    #: [rad] 相手の方位がこれより正面に近ければ、左右どちらで突いても腰の角度は
+    #: 同じなので、腕を交互に出す
+    aim_alternate_band: float = math.radians(5.0)
+    #: [s] 技の再生が終わってから観測を捨て続ける時間。**カメラは胴に付いていて
+    #: 腰と一緒に回る**ので、技の間の /opponent は機体の正面から見た位置ではない。
+    #: 再生中は捨て、終わったあとも検出器の遅れ (1〜2 フレーム) と追尾の均し
+    #: (α = 0.5) が抜けるまで捨てる
+    motion_blank_after: float = 0.2
+    #: [s] 観測を捨て終えてから次の技に入るまで、相手を見る時間。**倒れた相手を
+    #: 続けて打たない**ため（規則 10.2(b)(i)。ダウン中の攻撃はイエローカード）。
+    #: 技の間は観測を捨てるので、連打すると転倒判定 (fallen_time 続いたら倒れた) が
+    #: 回る時間が無くなる。fallen_time 以上に取れば、倒れていれば次の技の前に
+    #: RETREAT に切り替わる。短くすると連打は速くなるが、倒れた相手をもう 1 発打ちうる
+    restrike_wait: float = 0.7
 
 
 @dataclass

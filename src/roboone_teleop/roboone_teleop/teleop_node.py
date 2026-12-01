@@ -5,7 +5,7 @@ ros-architecture §2/§4 の約束事:
 
     受け取る: /joy (sensor_msgs/Joy)          … joy パッケージのノードが出す
     出す:     /estop (std_msgs/Bool)          … 脱力 / トルクオン。イベント時
-              /cmd_walk (geometry_msgs/Twist) … 歩行指令。20Hz
+              /cmd_walk (geometry_msgs/Twist) … 歩行指令。20Hz。linear.x / y は歩幅 [m/歩]
               /cmd_motion (std_msgs/String)   … 技名。イベント時
               /autonomy (std_msgs/Bool)       … 自律動作の可否。イベント時
 
@@ -16,7 +16,8 @@ teleop_params、状態表示は別ノードの仕事)。
 
 指令の対応 (割り当ての既定値は config/ps5_dualsense.yaml):
 
-    並行移動        左スティック  → linear.x / linear.y。**angular.z は載せない**ので
+    並行移動        左スティック  → linear.x / linear.y (歩幅 [m/歩]。倒し具合 x scale.*)。
+                                   **angular.z は載せない**ので
                                    斜め前・斜め後ろへは機体の向きを変えずに歩く。
                                    旋回はキーフレームモーション turn_l / turn_r の担当で、
                                    motion 側も /cmd_walk の angular.z を使わない
@@ -26,7 +27,8 @@ teleop_params、状態表示は別ノードの仕事)。
     ホームポジション /cmd_motion "home" → 少し置いて /estop false
     その場保持      /cmd_motion "hold" → 少し置いて /estop false … 今の姿勢のままトルクを入れる
                                    (転倒 → 脱力 → 起き上がり の経路。ホームは立位へ動き出すので使えない)
-    自律動作        /autonomy true … behavior ノードに指令権を渡す
+    自律動作        /autonomy true … behavior ノードに指令権を渡す。長押しで入り、
+                                   もう一度押すと /autonomy false で手動に戻る
 
 **脱力とトルクオンは /cmd_motion ではなく /estop に載せる。** 技名で送ると
 「非常停止がラッチされているのに torque_on が届く」という矛盾した状態を motion 側で
@@ -46,7 +48,9 @@ teleop_params、状態表示は別ノードの仕事)。
     奪い合いになる (ros-architecture §2 の「同時に起動しない」運用を、起動したまま
     実現するのがこのトピック)
   * スティックとパンチは効かない。指令権は behavior にある
-  * 下の 4 つだけは割り込みとして効き、**押した時点で自律動作を止める**:
+  * **自律ボタンをもう一度押すと止まる** (押した瞬間。長押しは要らない)。
+    トルクは入ったまま手動に戻り、teleop のゼロ指令で歩行は停止シーケンスに入る
+  * 下の 4 つも割り込みとして効き、**押した時点で自律動作を止める**:
       起き上がり / 脱力 / ホームポジション / その場保持
 
 安全側の設計 (無線なので、ここが本体):
@@ -63,8 +67,8 @@ teleop_params、状態表示は別ノードの仕事)。
   * **起動時の再武装**: 起動直後・トルクオン直後・自律動作から戻った直後は、
     デッドマンを一度離すまで歩行指令を受け付けない。ボタンを押したままの状態で
     復帰していきなり歩き出す事故を防ぐ。
-  * **加速度制限**: スティックの段差をそのまま速度指令にせず、1 周期あたりの
-    変化量を制限する。二足で速度指令が階段状に飛ぶと、それだけで転ぶ。
+  * **加速度制限**: スティックの段差をそのまま歩幅の指令にせず、1 周期あたりの
+    変化量を制限する (accel.*)。二足で指令が階段状に飛ぶと、それだけで転ぶ。
   * **常時 20Hz 送信**: 止まっているときもゼロを送り続ける。無送信で「最後の指令が
     残る」より、ゼロが来続けるほうが motion 側の実装が単純で安全になる。
     (自律動作中だけは behavior が同じ役目を負う)
@@ -273,13 +277,22 @@ class TeleopNode(Node):
 
     # ------------------------------------------------------------ 自律動作
     def _handle_autonomy(self, axes, buttons, now):
-        """長押しで自律動作に入る。抜けるのは割り込み側 (_interrupt)。"""
+        """同じボタンで自律動作を入り切りする。入るのは長押し、切るのは押した瞬間。
+
+        切るのを長押しにしないのは、止めたいときに autonomy_hold 秒遅れるから。
+        切ったあと押しっぱなしでも入り直さない (一度離すこと)。割り込み 4 つと
+        無通信でも切れる (_interrupt)。
+        """
         if not self._b_auto.pressed(axes, buttons):
             self._auto_since = None
             self._auto_fired = False
             return
-        if self._auto or self._auto_fired:
+        if self._auto_fired:
             return              # 押しっぱなしで再発火させない (一度離すこと)
+        if self._auto:
+            self._auto_fired = True
+            self._interrupt('自律ボタン')
+            return
         if self._auto_since is None:
             self._auto_since = now
             return
@@ -297,7 +310,7 @@ class TeleopNode(Node):
         self._publish_auto()
         self.get_logger().warn(
             '*** 自律動作 開始 *** /cmd_walk は behavior に渡した。'
-            '止めるには 起き上がり / 脱力 / ホーム / その場保持 のいずれか')
+            '止めるには 自律ボタンをもう一度 / 起き上がり / 脱力 / ホーム / その場保持')
 
     def _interrupt(self, reason: str):
         """自律動作を止める。既に手動なら何もしない。"""

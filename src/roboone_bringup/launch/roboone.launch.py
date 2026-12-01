@@ -8,10 +8,9 @@
 
 引数:
 
-    ui:=true|false        ui ノード（OLED / RGB LED / ブザー）
-                          ★2026-09-10 現在 /ui/* を出すノードが無いので、上げても
-                            何も表示されない（teleop の状態表示は teleop から外した。
-                            src/roboone_teleop/README.md §7）
+    ui:=true|false        ui ノード（OLED / RGB LED / ブザー）と ui_status
+                          （/motion/state・/autonomy・/behavior/state を /ui/* へ
+                          変換する。脱力・武装・自律に入ったときに音が鳴る）
     teleop:=true|false    joy + teleop ノード
     motion:=true|false    motion ノード（歩行 / 技 / IK / サーボ送信）
     allow_torque:=true|false  ★既定 true（機体が動く）。false で「読むだけ」の通し確認
@@ -144,6 +143,8 @@ def generate_launch_description():
         # ui ノードはデバイス単位で初期化失敗を握り潰すので、OLED が挿さって
         # いないだけで launch 全体が止まることはない。
         Node(package='roboone_ui', executable='ui_node', name='ui',
+             output='screen', condition=IfCondition(LaunchConfiguration('ui'))),
+        Node(package='roboone_ui', executable='ui_status', name='ui_status',
              output='screen', condition=IfCondition(LaunchConfiguration('ui'))),
 
         # --- 2) 操作系 ------------------------------------------------------

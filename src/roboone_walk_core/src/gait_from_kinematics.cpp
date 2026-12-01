@@ -252,12 +252,14 @@ int main(int argc, char ** argv)
   // → T を固定すると Lx の上限になる
   const double lth = config::L3 / 1000.0;
   const double lxSpeed = 0.5 * servoSpeed * lth * tStep / 1.875;
-  const double vxD = std::max(0.0, std::min(lxDesign, lxSpeed)) / tStep;
-  const double vxM = std::max(0.0, std::min(lxMech, lxSpeed)) / tStep;
-  const double vyD = std::max(0.0, lyDesign) / tStep, vyM = std::max(0.0, lyMech) / tStep;
-  // 純 FF の安定条件 (walk_core_spec §6): a T² (1 + 1/(e^{ωT}∓1)) < クランプ
-  const double axMax = gp.step_clamp_x / (tStep * tStep * (1.0 + 1.0 / (ewt - 1.0)));
-  const double ayMax = gp.step_clamp_in / (tStep * tStep * (1.0 + 1.0 / (ewt + 1.0)));
+  // 指令は歩幅 [m/歩] (2026-09-26 から。それまでは速度 v で歩幅 = v·T)
+  const double sxD = std::max(0.0, std::min(lxDesign, lxSpeed));
+  const double sxM = std::max(0.0, std::min(lxMech, lxSpeed));
+  const double syD = std::max(0.0, lyDesign), syM = std::max(0.0, lyMech);
+  // 純 FF の安定条件 (walk_core_spec §6): 1 歩の歩幅の変化 ΔL = step_rate·T が
+  // ΔL (1 + 1/(e^{ωT}∓1)) < クランプ。両足支持なし (ds_time = 0) の式
+  const double rxMax = gp.step_clamp_x / (tStep * (1.0 + 1.0 / (ewt - 1.0)));
+  const double ryMax = gp.step_clamp_in / (tStep * (1.0 + 1.0 / (ewt + 1.0)));
   const double by = W / (ewt + 1.0);
   const double t0 = std::log(2.0 - 2.0 / (ewt + 1.0)) / omega;
 
@@ -268,21 +270,21 @@ int main(int argc, char ** argv)
   std::printf("Lx 上限        design %.3f m / mech %.3f m   (到達域 x %.2f − クランプ %.3f)\n",
               lxDesign, lxMech, margin, gp.step_clamp_x);
   std::printf("Ly 上限        design %.3f m / mech %.3f m\n", lyDesign, lyMech);
-  std::printf("v_max          design (%.3f, %.3f) / mech (%.3f, %.3f) m/s\n", vxD, vyD, vxM, vyM);
+  std::printf("step_max       design (%.3f, %.3f) / mech (%.3f, %.3f) m\n", sxD, syD, sxM, syM);
   std::printf("Lx 速度上限    %.3f m  (T=%.2f でサーボ無負荷 %.1f rad/s の半分以下に収める条件)\n",
               lxSpeed, tStep, servoSpeed);
-  std::printf("a_max 上限     (%.2f, %.2f) m/s²  (純 FF の安定条件。余裕を見て 6 割程度に)\n",
-              axMax, ayMax);
+  std::printf("step_rate 上限 (%.3f, %.3f) m/s  (純 FF の安定条件。余裕を見て 6 割程度に)\n",
+              rxMax, ryMax);
   std::printf("横の DCM 幅 b_y %.1f mm、押し出し時間 T0 %.3f s (start_pushoff_max %.2f の内側か確認)\n",
               by * 1000.0, t0, gp.start_pushoff_max);
 
   const bool useDesign = lxDesign > 0.0 && lyDesign > 0.0;
-  const double vx = useDesign ? vxD : vxM, vy = useDesign ? vyD : vyM;
+  const double sx = useDesign ? sxD : sxM, sy = useDesign ? syD : syM;
   std::printf("\n--- gait.yaml 案 (%s 基準%s) ---\n", useDesign ? "design" : "mech",
               useDesign ? "" : "。この姿勢では足首が設計可動域の外なので機構限界で決めた");
   std::printf("z_c: %.3f\nt_step: %.2f\nfoot_spacing: %.4f\n", zc, tStep, W);
-  std::printf("v_max: [%.2f, %.2f]\na_max: [%.2f, %.2f]\n",
-              std::floor(vx * 100) / 100, std::floor(vy * 100) / 100,
-              std::floor(axMax * 0.6 * 100) / 100, std::floor(ayMax * 0.6 * 100) / 100);
+  std::printf("step_max: [%.3f, %.3f]\nstep_rate: [%.3f, %.3f]\n",
+              std::floor(sx * 1000) / 1000, std::floor(sy * 1000) / 1000,
+              std::floor(rxMax * 0.6 * 1000) / 1000, std::floor(ryMax * 0.6 * 1000) / 1000);
   return 0;
 }

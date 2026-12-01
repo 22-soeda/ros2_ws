@@ -11,7 +11,7 @@ topics:
   # --- 操作入力 ---
   - /joy                # 生のコントローラ入力。teleop の解釈ミスと切り分けられる
   # --- 指令 ---
-  - /cmd_walk           # 20Hz
+  - /cmd_walk           # 20Hz。linear.x / y は歩幅 [m/歩] (2026-09-26 まで速度 [m/s])
   - /cmd_motion
   - /estop              # 脱力・トルクオンの履歴
   - /autonomy           # 手動 / 自律の切り替え履歴
@@ -38,6 +38,9 @@ topics:
   # 安定化の中身（姿勢・角速度・足首と胴体の補正・支持脚と位相）。100Hz。
   # 並びは layout.dim[0].label（motion_node.cpp の kStabFields）
   - /motion/stab
+  # 推定 ξ と踏み出し補正（推定した重心・速さ・ξ、遅らせた計画の ξ、ずれ、計画へ渡した補正）。
+  # 100Hz。並びは layout.dim[0].label（motion_node.cpp の kDcmFields）。dcm.gain が 0 でも出る
+  - /motion/dcm
   # --- 判断層 ---
   - /opponent           # 敵機の位置・上端高さ・状態（roboone_interfaces/Opponent）
   - /ring_edge          # 方位ごとの床の切れ目。64 個の float なので軽い

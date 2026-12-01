@@ -188,7 +188,9 @@ def _union_find(n_nodes, pairs):
     starts = np.flatnonzero(np.r_[True, a_s[1:] != a_s[:-1]])
     heads = a_s[starts]
 
-    lab = np.arange(n_nodes, dtype=np.int64)
+    # int32 で回す。ラベルは節点の番号なので 21 億まで入れば足り、int64 の半分の
+    # 帯域で済む (毎回 lab[b_s] と new[new] を舐めるので、ここが効く)
+    lab = np.arange(n_nodes, dtype=np.int32)
     while True:
         # 隣が持っている最小のラベルを受け取る
         new = lab.copy()
@@ -205,6 +207,21 @@ def _union_find(n_nodes, pairs):
 
     uniq, inv = np.unique(lab, return_inverse=True)
     return inv.astype(np.int32).reshape(-1), int(uniq.size)
+
+
+#: 格子の形ごとの引き表 (label_voxels)。中身は -1 で、使うたびに書いて戻す
+_LOOKUP = {}
+
+
+def _lookup_for(shape):
+    """Shape 用の引き表を返す。無ければ作る。全体が -1 であることが前提。"""
+    got = _LOOKUP.get(shape)
+    if got is None:
+        got = np.full(int(shape[0]) * int(shape[1]) * int(shape[2]), -1,
+                      dtype=np.int32)
+        _LOOKUP.clear()                 # 形が変わったら前のは捨てる (param 変更時)
+        _LOOKUP[shape] = got
+    return got
 
 
 #: 3 次元の 26 近傍のうち、重複しない 13 方向 (残りは符号を反転したもの)
@@ -228,36 +245,55 @@ def label_voxels(vox, shape):
     (実機で「人・什器」に化ける)。ボクセルで切ると、離れて浮いたものは別の塊に
     なり、点数とセル数の門で落ちる。
 
-    密な 3 次元配列は作らない。占有は物の表面ぶんしか無い (数百) ので、
-    ボクセルの通し番号を searchsorted で引くほうが速くて場所も食わない。
+    **隣は表を引くだけで見つける** (2026-09-26 に書き直した)。ボクセルの通し番号を
+    (u*nv + v)*nw + w の 1 本の整数にしておくと、26 近傍のどの向きも
+    **その整数へ足す定数**になる (座標を作り直さなくてよい)。引くのは格子ぶんの
+    表で、格子は変わらないので使い回す。前は向きごとに座標を作って searchsorted
+    していて、実機の bag (水平付け 640x480) で 1 枚あたり 3.3 ms 使っていた。
+
+    表は nu*nv*nw の int32 で、5 cm セル・帯 1.16 m なら 2 MB。使い終わりに
+    触った分だけ -1 に戻す (全体を埋め直さない)。**呼ぶのは検出のスレッドだけ**
+    (depth のコールバックは 1 本の callback group に閉じている)。
     """
     m = len(vox)
     if m == 0:
         return np.zeros(0, dtype=np.int32), 0
     nu, nv, nw = shape
     vox = np.asarray(vox, dtype=np.int64)
-    key = (vox[:, 0] * nv + vox[:, 1]) * nw + vox[:, 2]
-    order = np.argsort(key, kind='stable')
-    key_sorted = key[order]
+    u, v, w = vox[:, 0], vox[:, 1], vox[:, 2]
+    key = (u * nv + v) * nw + w
 
+    look = _lookup_for(shape)
+    look[key] = np.arange(m, dtype=np.int32)
+    # 軸ごとの「+1 できる / -1 できる」を先に作る。向きごとに作り直さない
+    # 無い組 (d = 0) は「その軸に制約なし」の意味で get が None を返す
+    ok_axis = {(0, 1): u < nu - 1, (0, -1): u > 0,
+               (1, 1): v < nv - 1, (1, -1): v > 0,
+               (2, 1): w < nw - 1, (2, -1): w > 0}
     pairs = []
     src = np.arange(m, dtype=np.int32)
-    for off in _NB26:
-        nb = vox + off
-        ok = np.ones(m, dtype=bool)
-        for ax, hi in enumerate(shape):
-            ok &= (nb[:, ax] >= 0) & (nb[:, ax] < hi)
-        if not ok.any():
-            continue
-        nk = (nb[ok, 0] * nv + nb[ok, 1]) * nw + nb[ok, 2]
-        pos = np.searchsorted(key_sorted, nk)
-        hit = pos < m
-        pos = np.minimum(pos, m - 1)
-        hit &= key_sorted[pos] == nk
-        if not hit.any():
-            continue
-        pairs.append(np.stack([src[ok][hit], order[pos[hit]].astype(np.int32)],
-                              axis=1))
+    try:
+        for du, dv, dw in _NB26:
+            ok = None
+            for ax, d in ((0, du), (1, dv), (2, dw)):
+                mask = ok_axis.get((ax, d))
+                if mask is not None:
+                    ok = mask if ok is None else (ok & mask)
+            delta = (du * nv + dv) * nw + dw
+            if ok is None:
+                j = look[key + delta]
+                a = src
+            else:
+                if not ok.any():
+                    continue
+                j = look[key[ok] + delta]
+                a = src[ok]
+            hit = j >= 0
+            if not hit.any():
+                continue
+            pairs.append(np.stack([a[hit], j[hit]], axis=1))
+    finally:
+        look[key] = -1                  # 触った分だけ戻す
 
     inv, n = _union_find(m, pairs)
     return inv + 1, n

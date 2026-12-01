@@ -46,34 +46,34 @@ class March(WalkEngine):
         return self._no_x(super()._step_params_ds)
 
     def _no_x(self, fn):
-        v0 = self.v[0]
-        self.v[0] = 0.0
+        s0 = self.step[0]
+        self.step[0] = 0.0
         try:
             return fn()
         finally:
-            self.v[0] = v0
+            self.step[0] = s0
 
 
-def _on(vx, vy):
-    return lambda t: (vx, vy) if 0.5 <= t < 8.5 else (0.0, 0.0)
+def _on(sx, sy):
+    return lambda t: (sx, sy) if 0.5 <= t < 8.5 else (0.0, 0.0)
 
 
 def _two(a, b):
     return lambda t: (0.0, 0.0) if t < 0.5 else (a if t < 5.5 else (b if t < 10.5 else (0.0, 0.0)))
 
 
-def profiles(vx, vy):
-    """(名前, 計画器, 指令, 長さ [s])。"""
+def profiles(sx, sy):
+    """(名前, 計画器, 指令, 長さ [s])。sx, sy は歩幅の上限 (step_max) [m/歩]。"""
     return [
-        ('march', March, _on(vx, 0.0), 16.0),
-        ('fwd', WalkEngine, _on(vx, 0.0), 16.0),
-        ('back', WalkEngine, _on(-vx, 0.0), 16.0),
-        ('left', WalkEngine, _on(0.0, vy), 16.0),
-        ('right', WalkEngine, _on(0.0, -vy), 16.0),
-        ('diag', WalkEngine, _on(0.8 * vx, 0.625 * vy), 16.0),
-        ('rev_y', WalkEngine, _two((0.0, vy), (0.0, -vy)), 18.0),
-        ('f_bdiag', WalkEngine, _two((vx, 0.0), (-vx, -vy)), 18.0),
-        ('f_diag', WalkEngine, _two((vx, 0.0), (0.7 * vx, -0.75 * vy)), 18.0),
+        ('march', March, _on(sx, 0.0), 16.0),
+        ('fwd', WalkEngine, _on(sx, 0.0), 16.0),
+        ('back', WalkEngine, _on(-sx, 0.0), 16.0),
+        ('left', WalkEngine, _on(0.0, sy), 16.0),
+        ('right', WalkEngine, _on(0.0, -sy), 16.0),
+        ('diag', WalkEngine, _on(0.8 * sx, 0.625 * sy), 16.0),
+        ('rev_y', WalkEngine, _two((0.0, sy), (0.0, -sy)), 18.0),
+        ('f_bdiag', WalkEngine, _two((sx, 0.0), (-sx, -sy)), 18.0),
+        ('f_diag', WalkEngine, _two((sx, 0.0), (0.7 * sx, -0.75 * sy)), 18.0),
     ]
 
 
@@ -107,7 +107,7 @@ def scan(reach, p, real_half):
         return cache[k]
 
     r = {'inward': float('nan'), 'vlat': float('nan'), 'diverged': [], 'clamped': [], 'bad': {}}
-    for name, cls, fn, t_end in profiles(*p.v_max):
+    for name, cls, fn, t_end in profiles(*p.step_max):
         e = cls(p)
         n = 0
         prev = None

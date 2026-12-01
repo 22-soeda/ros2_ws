@@ -75,11 +75,11 @@ std::string MotionController::stateText() const
   return s;
 }
 
-void MotionController::setWalkCmd(double vx, double vy, double wz, double stamp, bool march)
+void MotionController::setWalkCmd(double sx, double sy, double wz, double stamp, bool march)
 {
   std::lock_guard<std::mutex> lk(walk_mtx_);
-  walk_cmd_[0] = vx;
-  walk_cmd_[1] = vy;
+  walk_cmd_[0] = sx;     // 歩幅 [m/歩]
+  walk_cmd_[1] = sy;
   walk_march_ = march;
   walk_stamp_ = stamp;
   if (std::abs(wz) > 1e-3 && !warned_yaw_) {
@@ -168,8 +168,16 @@ void MotionController::startBlend(
   reportPlayerWarning();
 }
 
-void MotionController::handleMotionRequest(const std::string & name, double now)
+void MotionController::handleMotionRequest(const std::string & req, double now)
 {
+  // "punch_r@12.5" = 技名 + 狙いの角度 (motion_library.hpp「狙いを付ける技」)
+  std::string name;
+  bool has_aim = false;
+  double aim_deg = 0.0;
+  if (!parseMotionRequest(req, name, has_aim, aim_deg)) {
+    ev_.warn("読めない技の指定 \"" + req + "\" (技名@角度 [deg] の形で送る)");
+    return;
+  }
   if (name == kHoldMotion) {
     // その場保持。脱力中なら「次の武装は実測姿勢のまま」の予約、
     // トルクが入っていれば今の目標姿勢で止まる
@@ -228,10 +236,24 @@ void MotionController::handleMotionRequest(const std::string & name, double now)
   // 技のあとは HOLD。いまは上の ARMING 弾きで stay_after_arm_ が立ったまま
   // ここへ来ることはないが、弾きを緩めたときに STAY へ落ちないよう対にしておく。
   stay_after_arm_ = false;
-  player_.start(*lib_->find(name), cur_pose_, home_pose_, now, *map_);
+  const Motion & m = *lib_->find(name);
+  std::string aim_note;
+  const double aim = aimMotion(m, has_aim, aim_deg, aimed_motion_, aim_note);
+  if (has_aim && !m.aimable()) {
+    ev_.warn(fmt(
+        "技 \"%s\" は狙い (aim:) を持たないので角度 %+.1f deg は捨てる", name.c_str(), aim_deg));
+  }
+  if (!aim_note.empty()) {ev_.warn("技 \"" + name + "\": " + aim_note);}
+  player_.start(aimed_motion_, cur_pose_, home_pose_, now, *map_);
   reportPlayerWarning();
   setState(State::MOTION);
-  ev_.info(fmt("技 \"%s\" 再生 (%.2fs)", name.c_str(), player_.duration()));
+  if (m.aimable()) {
+    ev_.info(fmt(
+        "技 \"%s\" 再生 (%.2fs, 狙い %s %+.1f deg%s)", name.c_str(), player_.duration(),
+        m.aim_axis.c_str(), aim, has_aim ? "" : " = 既定"));
+  } else {
+    ev_.info(fmt("技 \"%s\" 再生 (%.2fs)", name.c_str(), player_.duration()));
+  }
 }
 
 void MotionController::resetWalk()
@@ -244,7 +266,7 @@ void MotionController::resetWalk()
 
 void MotionController::tickWalk(double now, double dt)
 {
-  double vx = 0.0, vy = 0.0;
+  double sx = 0.0, sy = 0.0;       // 歩幅 [m/歩]
   bool march = false;
   {
     std::lock_guard<std::mutex> lk(walk_mtx_);
@@ -253,13 +275,13 @@ void MotionController::tickWalk(double now, double dt)
     // 入れっぱなしになる口 (パラメータなど) は持たない。2026-09-20 に一度
     // パラメータで持ったら、HOLD に入った瞬間にデッドマンと無関係に踏み出した。
     if (walk_stamp_ > 0.0 && now - walk_stamp_ <= opt_.cmd_timeout) {
-      vx = walk_cmd_[0];
-      vy = walk_cmd_[1];
+      sx = walk_cmd_[0];
+      sy = walk_cmd_[1];
       march = walk_march_;
     }
   }
   if (!opt_.walk_enable) {
-    vx = vy = 0.0;
+    sx = sy = 0.0;
     march = false;
   }
   if (march != walk_.march()) {
@@ -267,7 +289,8 @@ void MotionController::tickWalk(double now, double dt)
   }
   walk_.setMarch(march);
 
-  const rwc::WalkOutputs o = walk_.update(vx, vy, dt);
+  // xi_fb_ は踏み出し補正 (setWalkFeedback)。0 なら純フィードフォワード
+  const rwc::WalkOutputs o = walk_.update(sx, sy, dt, xi_fb_);
   walk_out_ = o;
   walk_ticked_ = true;
 
@@ -292,7 +315,7 @@ void MotionController::tickWalk(double now, double dt)
   cur_pose_.arm = hold_pose_.arm;
 
   // 実際に出している足先が設計可動域を出ていないか見張る。gait.yaml が
-  // 到達域から逆算されている前提が崩れる (v_max を手で上げた、z_c がずれた) と
+  // 到達域から逆算されている前提が崩れる (step_max を手で上げた、z_c がずれた) と
   // ここに出る。指令自体は送る — 止めるほうが危ないので、記録だけ残す。
   if (++reach_tick_ >= static_cast<int>(opt_.loop_hz / 10.0)) {
     reach_tick_ = 0;

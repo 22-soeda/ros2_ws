@@ -39,7 +39,7 @@
 | `/odom` | `nav_msgs/Odometry` | motion →（**未実装。無くても動く**） |
 | `/autonomy` | `std_msgs/Bool` (latched) | teleop → |
 | `/estop` | `std_msgs/Bool` (latched) | teleop → |
-| `/cmd_walk` | `geometry_msgs/Twist` | → motion（20 Hz） |
+| `/cmd_walk` | `geometry_msgs/Twist` | → motion（20 Hz）。linear.x / y は**歩幅 [m/歩]**。判断は速度で持ち、出口で `robot.step_period` を掛ける（2026-09-26 から） |
 | `/cmd_motion` | `std_msgs/String` | → motion（イベント） |
 | `/behavior/state` | `std_msgs/String` | → 記録・ui（状態変化時） |
 | `/behavior/debug` | `std_msgs/Float64MultiArray` | → 記録・PlotJuggler（20 Hz） |

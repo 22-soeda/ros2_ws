@@ -9,7 +9,8 @@ ros-architecture §2/§4 と docs/behavior_planning.pdf §6 の約束事:
               /odom          (nav_msgs/Odometry)            歩の境界ごと
               /autonomy      (std_msgs/Bool, latched)       teleop から
               /estop         (std_msgs/Bool, latched)       teleop から
-    出す:     /cmd_walk        (geometry_msgs/Twist)        20Hz
+    出す:     /cmd_walk        (geometry_msgs/Twist)        20Hz。linear.x / y は歩幅 [m/歩]
+                                                            (判断は速度で持ち、出口で換算。下の 5.)
               /cmd_motion      (std_msgs/String)            イベント時
               /behavior/state  (std_msgs/String)            状態変化時
               /behavior/debug  (std_msgs/Float64MultiArray) 20Hz
@@ -36,6 +37,12 @@ motion ノードはまだ書かれていない。/odom が来ないうちは、�
 積分してリング座標系を進める（roboone_behavior.behavior.ring.RingPose）。滑りも
 指令と実際のずれも式 (6) の余裕 d_margin が吸収する前提なので、精度の性質は
 同じで、係数 κ_s が大きくなるだけである。/odom が来ればそちらへ自動で乗り換える。
+
+**5. /cmd_walk は歩幅 [m/歩] で出す (2026-09-26 から)。** motion ノードの歩行指令が速度から
+歩幅に変わった。行動層の判断 (間合い・縁・推測航法) は速度 [m/s] のまま持ち、publish する
+瞬間だけ robot.step_period (1 歩の時間 = gait.yaml の ds_time + t_step) を掛けて歩幅にする。
+推測航法は自分の出した速度を積分するので、step_period が実機の 1 歩と合っていれば、
+歩幅 / 1 歩の時間 = 速度 で辻褄が合う。gait.yaml の時間を変えたら step_period も揃えること。
 
 **4. /motion/state の書式は決め打ちにしない。** 歩行ノートは「状態・支持脚・
 位相を文字列で」としか決めていない。先頭の語を状態、`key=value` を属性として
@@ -280,8 +287,11 @@ class BehaviorNode(Node):
 
         active = self.autonomy and not self.estop
         if active:
+            # /cmd_walk は歩幅 [m/歩]。判断は速度のまま持ち、ここで 1 歩の時間を掛ける (docstring 5.)
+            step_t = self.core.p.robot.step_period
             t = Twist()
-            t.linear.x, t.linear.y, t.angular.z = cmd.vx, cmd.vy, cmd.wz
+            t.linear.x, t.linear.y = cmd.vx * step_t, cmd.vy * step_t
+            t.angular.z = cmd.wz
             self.pub_walk.publish(t)
         elif self.was_autonomous:
             # 指令権を返す瞬間に 0 を 1 通。最後に出した速度を残さない

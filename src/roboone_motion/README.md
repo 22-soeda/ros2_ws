@@ -2,7 +2,9 @@
 
 `/cmd_walk`・`/cmd_motion`・`/estop` を受けて、歩行計画と技を走らせ、IK を通して
 Feetech サーボへ送る。`/camera/imu`（RealSense 内蔵 IMU）から胴体の傾きを推定し、
-足首と股で立位・歩行を安定化する（下の「IMU の安定化」）。
+足首と股で立位・歩行を安定化する（下の「IMU の安定化」）。実測の関節角と IMU から
+推定した ξ で、動歩行の着地点をずらす踏み出し補正も持つ（下の「推定 ξ と踏み出し補正」）。
+**`/cmd_walk` の linear.x / y は 1 歩の歩幅 [m/歩]**（2026-09-26 から。それまでは速度 [m/s]）。
 **実機に位置指令を書くのは、通常運用ではこのノードだけ。**
 `ros-architecture` §3 の「200Hz ループ」の実体。
 
@@ -27,6 +29,7 @@ include/roboone_motion/
   motion_control.hpp ★生成層    状態機械・歩行・技の再生
   imu_attitude.hpp   IMU の生値 -> 胴体のロール・ピッチと角速度
   stabilizer.hpp     IMU の安定化。出力は PoseCodec へ渡す補正（PoseCorrection）
+  dcm_estimator.hpp  推定 ξ と踏み出し補正。出力は次の周期の歩行計画へ渡す xi_fb
 src/
   motion_node.cpp    ROS の殻。パラメータを読んで層を組み、200Hz で回してログを流す
 ```
@@ -39,6 +42,7 @@ src/
 
 ```
 bank_.states()  ->  codec_.decode()  ->  ctrl_.step()  ->  stab_.update()
+                ->  dcm_.update() (-> 次の周期の ctrl_.setWalkFeedback)
                 ->  codec_.encode(目標, 補正)  ->  bank_.setTargets()
 ```
 
@@ -197,7 +201,7 @@ IK で戻すと別のクランク角（+83 deg）になる = 足裏で補間す�
 
 | walk_mode | 計画器 | 設定 | 歩き方 |
 |---|---|---|---|
-| `dynamic`（既定） | `rwc::WalkEngine`（walk_core） | `gait.yaml` | DCM・純フィードフォワード。1 歩 0.6 s |
+| `dynamic`（既定） | `rwc::WalkEngine`（walk_core） | `gait.yaml` | DCM。既定は純フィードフォワード（`dcm.gain` を上げると推定 ξ で着地点をずらす）。1 歩 = `ds_time` + `t_step` |
 | `static` | `rwc::StaticWalkEngine`（static_walk） | `static_gait.yaml` | 両足支持で重心を支持足の上へ移し（SHIFT）、止めたまま足を振り出す（SWING）。1 歩の時間は `static_gait.yaml` 次第（2026-09-18 は観察用に約 6.4 s） |
 
 どちらも出力は `rwc::WalkOutputs` なので、足先の組み立て（`walkFeet()`。計画の立位を
@@ -241,8 +245,9 @@ IK で戻すと別のクランク角（+83 deg）になる = 足裏で補間す�
 ## IMU の安定化（`imu_attitude.hpp` / `stabilizer.hpp`）
 
 設計の原本は `docs/imu_biped_walking.pdf` §4 と `docs/ros2_walk_implementation.pdf` §5・§9。
-そのうち**段 1〜3（足首のジャイロ減衰・傾きの比例・胴体の補正）**を入れてある。
-踏み出し補正（推定 ξ を walk_core の着地点へ入れる段 7・8）と接地判定・転倒検知はまだ無い。
+そのうち**段 1〜3（足首のジャイロ減衰・傾きの比例・胴体の補正）**をここに、
+**段 8（推定 ξ による踏み出し補正）**を下の「推定 ξ と踏み出し補正」に入れてある。
+接地判定・位相のリセット（段 7）と転倒検知はまだ無い。
 
 | | 中身 |
 |---|---|
@@ -260,6 +265,25 @@ IK で戻すと別のクランク角（+83 deg）になる = 足裏で補間す�
 胴体から見てつま先を下げる（= 押し戻す）向きでなければ落ちる。文書の式 (47) の
 R_BL をそのまま `body_pitch` に読み替えると胴体の補正の向きが逆になる点は
 `stabilizer.hpp` の冒頭に書いた。
+
+## 推定 ξ と踏み出し補正（`dcm_estimator.hpp`）
+
+設計の原本は `docs/imu_biped_walking.pdf` §1.2（支持足を基準にした重心の推定）と §4.5（踏み出し）。
+
+| | 中身 |
+|---|---|
+| 推定 | 実測の足裏（FK。50Hz の読み出し）から「支持足 → 重心」のベクトルを取り、IMU のロール・ピッチで世界の向きへ回す。速さは胴体の回転（ジャイロ × 腕の長さ）と関節の動き（実測の差分）の和。ξ̂ = x̂ + ẋ̂/ω。支持足の重みは計画の ZMP の位置で配る |
+| 比べ方 | 実機は計画から遅れて付いてくる（45〜140ms）ので、**`dcm.delay` だけ遅らせた計画の ξ と比べる**。足の位置と重みも同じだけ遅らせる。着地で計画の ξ を付け直した分（`xi_shift`）は今の分を足して、二重に数えない |
+| 補正 | ずれ × ゲイン × e^{ω(delay + dt)} を `xi_fb` として**次の周期の**歩行計画へ渡す。計画器（walk_core）は通常歩の着地点の予測に足し、着地の瞬間に計画の ξ を同じだけ付け直す（`roboone_walk_ref/walk_core/engine.py` の docstring） |
+| 効かせ方 | 動歩行の STEP の間だけ。推定が取れない（IMU・実測が古い）周期は 0 へ戻す（`fb_rate`）。静歩行の計画器は使わない |
+
+**ゲイン（`dcm.gain_x` / `dcm.gain_y`）の既定は 0。** その間も推定は回って `/motion/dcm` に
+出る（HOLD でも回るので、`roboone_bringup` の `roboone.launch.py allow_torque:=false` で上げて
+Options で HOLD に入れれば、機体を手で傾けて向きを見られる。IMU が要るので motion 単体では出ない）。
+入れる順番と見るものは `config/motion_node.yaml` の `dcm:` の注記と `docs/commands.md`
+「推定 ξ と踏み出し補正」。★受けられる押しは小さい（着地点のずらしの上限 `step_clamp_*` を
+1 歩の伸び e^{ω(Td+Ts)} で割ったくらい）。向き・遅れの合わせ方・付け直しは
+`motion_selftest` の [12] が検算している。
 
 ## 実行形
 
@@ -283,7 +307,7 @@ ros2 run roboone_motion motion_teach --format angle   # 脚をサーボ角で出
 # 自己検算
 ros2 run roboone_motion motion_selftest
 ros2 run roboone_motion motion_selftest --strict      # 設定の門のエラーも失敗にする
-#   [7] IMU の姿勢推定、[8] 安定化の向き、[9] 静歩行も見る
+#   [7] IMU の姿勢推定、[8] 安定化の向き、[9] 静歩行、[12] 推定 ξ と踏み出し補正も見る
 ros2 run roboone_motion motion_selftest --gait /tmp/g.yaml --home-pose /tmp/h.yaml --strict
 ```
 
@@ -316,6 +340,8 @@ ros2 run roboone_motion motion_selftest --gait /tmp/g.yaml --home-pose /tmp/h.ya
 | `/motion/servo_states` | サーボ空間。position=実測カウント / velocity=**目標カウント** / effort=負荷 |
 | `/motion/servo_current` | 電流。position=サンプル数 / velocity=区間平均 / effort=**区間ピーク** |
 | `/motion/diagnostics` | バスごとの電圧・最高温度・応答軸数・エラービット |
+| `/motion/stab` | 安定化の中身（並びは `motion_node.cpp` の `kStabFields`。100Hz） |
+| `/motion/dcm` | 推定 ξ と踏み出し補正（並びは `kDcmFields`。100Hz）。推定した重心・速さ・ξ、遅らせた計画の ξ、ずれ、計画へ渡した補正 |
 
 - **指令と実測を両方出す**のは、「荷重で沈む」を後から見るには**差**が要るから
 - **関節空間とサーボ空間を両方出す**のは、間に膝 4 節リンクが挟まっていて

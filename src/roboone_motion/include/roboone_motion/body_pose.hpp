@@ -360,7 +360,7 @@ inline std::string legPathWhy(const rk::LegServoPathResult & r)
 /// 足裏の目標が「どこまで安心して使えるか」の 3 段階。
 ///
 /// 判定の中身は roboone_walk_core/src/gait_from_kinematics.cpp の probe() と同じ。
-/// あちらは歩行パラメータ (gait.yaml の v_max・foot_spacing・z_c) を **決める**ために
+/// あちらは歩行パラメータ (gait.yaml の step_max・foot_spacing・z_c) を **決める**ために
 /// 到達域を走査し、こちらは走らせている軌道がその範囲に収まっているかを**確かめる**。
 /// しきい値はどちらも同じ config ヘッダ (JOINT_LIMIT_* / CRANK_LIMIT_DEG /
 /// TH5_LIMIT_DEG) を読むので、値がずれることはない。組み合わせ方だけが 2 か所にある。

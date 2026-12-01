@@ -30,11 +30,11 @@ class MarchWalkEngine(WalkEngine):
     """足踏み (その場で歩を続ける) を試すための、**可視化専用**の包み。
 
     実機の歩行エンジン (roboone_walk_core) にも、仕様原本の walk_core にも入っていない。
-    walk_core は「速度指令が小さい = 止まる」で歩き出しと歩き続けを決めるので、
+    walk_core は「歩幅の指令が小さい = 止まる」で歩き出しと歩き続けを決めるので、
     指令ゼロでは足踏みにならない。march=True の周期だけ、その 2 つのしきい値
-    (v_start_eps / v_stop_eps) を無効にしたパラメータで回す。
+    (step_start_eps / step_stop_eps) を無効にしたパラメータで回す。
 
-    速度指令は通常どおり a_max で整形されるので、前進から足踏みへ移るときも
+    歩幅の指令は通常どおり step_rate で整形されるので、前進から足踏みへ移るときも
     踏み出し量はなめらかに 0 へ落ちる。踏み出し量を一気に 0 にすると純 FF では
     発散する (2026-09-17 に試走で確認) ので、その経路は作らない。
     JS 側の同じ包みは template.html の MarchWalkEngineJS。
@@ -43,13 +43,13 @@ class MarchWalkEngine(WalkEngine):
     def __init__(self, params: Optional[GaitParams] = None):
         super().__init__(params)
         self._p_base = self.p
-        self._p_march = replace(self.p, v_start_eps=-1.0, v_stop_eps=-1.0)
+        self._p_march = replace(self.p, step_start_eps=-1.0, step_stop_eps=-1.0)
 
-    def update(self, vx_cmd: float, vy_cmd: float, dt: float,
+    def update(self, sx_cmd: float, sy_cmd: float, dt: float,
                estop: bool = False, march: bool = False):
         self.p = self._p_march if march else self._p_base
         try:
-            return super().update(vx_cmd, vy_cmd, dt, estop)
+            return super().update(sx_cmd, sy_cmd, dt, estop)
         finally:
             self.p = self._p_base
 
@@ -69,10 +69,10 @@ class MarchStaticWalkEngine(StaticWalkEngine):
     def _moving(self, eps):
         return self._march or super()._moving(eps)
 
-    def update(self, vx_cmd: float, vy_cmd: float, dt: float,
+    def update(self, sx_cmd: float, sy_cmd: float, dt: float,
                estop: bool = False, march: bool = False):
         self._march = march
-        return super().update(vx_cmd, vy_cmd, dt, estop)
+        return super().update(sx_cmd, sy_cmd, dt, estop)
 
 
 @dataclass
@@ -81,7 +81,7 @@ class Scenario:
     label: str
     desc: str
     duration: float
-    # t -> (vx, vy) 生指令。3 要素目に True を入れた周期は足踏み
+    # t -> (sx, sy) 生指令 (歩幅 [m/歩])。3 要素目に True を入れた周期は足踏み
     cmd: Callable[[float], tuple]
     planner: str = 'dcm'          # 'dcm' (動歩行 walk_core) / 'static' (静歩行 static_walk)
     record_every: int = RECORD_EVERY
@@ -91,39 +91,43 @@ class Scenario:
 
 
 def default_scenarios() -> List[Scenario]:
-    """前後・左右・斜め、それとスティックを動かし続ける操縦シナリオ。"""
+    """前後・左右・斜め、それとスティックを動かし続ける操縦シナリオ。
+
+    指令は歩幅 [m/歩] (2026-09-26 から)。動歩行の値は gait.yaml の step_max (35, 14) mm
+    の範囲で、静歩行は static_gait.yaml の step_max (60, 24) mm の範囲で取ってある。
+    """
     return [
-        Scenario('fwd', '前進', 'vx=+0.10 m/s を 4 s → 停止', 8.0,
-                 lambda t: (0.10, 0.0) if 0.5 <= t < 4.5 else (0.0, 0.0)),
-        Scenario('back', '後進', 'vx=−0.10 m/s を 4 s → 停止', 8.0,
-                 lambda t: (-0.10, 0.0) if 0.5 <= t < 4.5 else (0.0, 0.0)),
-        Scenario('left', '左移動', 'vy=+0.06 m/s (左足から踏み出す)', 8.0,
-                 lambda t: (0.0, 0.06) if 0.5 <= t < 4.5 else (0.0, 0.0)),
-        Scenario('right', '右移動', 'vy=−0.06 m/s (右足から踏み出す)', 8.0,
-                 lambda t: (0.0, -0.06) if 0.5 <= t < 4.5 else (0.0, 0.0)),
-        Scenario('diag', '斜め前 (左)', 'vx=+0.08, vy=+0.05 の平行移動。機体は回転しない', 8.0,
-                 lambda t: (0.08, 0.05) if 0.5 <= t < 4.5 else (0.0, 0.0)),
+        Scenario('fwd', '前進', '歩幅 +35 mm を 4 s → 停止', 8.0,
+                 lambda t: (0.035, 0.0) if 0.5 <= t < 4.5 else (0.0, 0.0)),
+        Scenario('back', '後進', '歩幅 −35 mm を 4 s → 停止', 8.0,
+                 lambda t: (-0.035, 0.0) if 0.5 <= t < 4.5 else (0.0, 0.0)),
+        Scenario('left', '左移動', '横の歩幅 +14 mm (左足から踏み出す)', 8.0,
+                 lambda t: (0.0, 0.014) if 0.5 <= t < 4.5 else (0.0, 0.0)),
+        Scenario('right', '右移動', '横の歩幅 −14 mm (右足から踏み出す)', 8.0,
+                 lambda t: (0.0, -0.014) if 0.5 <= t < 4.5 else (0.0, 0.0)),
+        Scenario('diag', '斜め前 (左)', '歩幅 (+28, +8) mm の平行移動。機体は回転しない', 8.0,
+                 lambda t: (0.028, 0.008) if 0.5 <= t < 4.5 else (0.0, 0.0)),
         Scenario('stick', 'スティック操縦', '前進 → 斜め右前 → 斜め左前 → 停止 と指令を切り替える', 10.0,
                  _stick_profile),
         Scenario('march', '足踏み (試作)',
                  'その場足踏みを 5 s → 停止。★可視化だけの試作で、実機の歩行エンジンには無い',
                  9.0, lambda t: (0.0, 0.0, 0.5 <= t < 5.5)),
         Scenario('march_mix', '前進と足踏み (試作)',
-                 '足踏み → 前進 0.10 m/s → 指令を離して足踏み → 停止。'
+                 '足踏み → 前進 35 mm/歩 → 指令を離して足踏み → 停止。'
                  '★可視化だけの試作で、実機の歩行エンジンには無い',
                  14.0, _march_mix_profile),
         # --- 静歩行 (static_walk)。1 歩に 2 s 以上かかる (static_gait.yaml 次第) ので 50 Hz で記録する
         Scenario('st_fwd', '静歩行 前進',
-                 '重心を支持足の上へ移してから足を振り出す。vx=+0.10 m/s を 9 s → 停止',
-                 18.0, lambda t: (0.10, 0.0) if 0.5 <= t < 9.5 else (0.0, 0.0),
+                 '重心を支持足の上へ移してから足を振り出す。歩幅 +60 mm を 9 s → 停止',
+                 18.0, lambda t: (0.06, 0.0) if 0.5 <= t < 9.5 else (0.0, 0.0),
                  planner='static', record_every=4, settle_tail=1.5),
         Scenario('st_left', '静歩行 左移動',
-                 'vy=+0.04 m/s を 9 s → 停止',
-                 15.0, lambda t: (0.0, 0.04) if 0.5 <= t < 9.5 else (0.0, 0.0),
+                 '横の歩幅 +24 mm を 9 s → 停止',
+                 15.0, lambda t: (0.0, 0.024) if 0.5 <= t < 9.5 else (0.0, 0.0),
                  planner='static', record_every=4, settle_tail=1.5),
         Scenario('st_diag', '静歩行 斜め後ろ (右)',
-                 'vx=−0.08, vy=−0.025 を 9 s → 停止',
-                 15.0, lambda t: (-0.08, -0.025) if 0.5 <= t < 9.5 else (0.0, 0.0),
+                 '歩幅 (−48, −15) mm を 9 s → 停止',
+                 15.0, lambda t: (-0.048, -0.015) if 0.5 <= t < 9.5 else (0.0, 0.0),
                  planner='static', record_every=4, settle_tail=1.5),
         Scenario('st_march', '静歩行 足踏み (試作)',
                  'その場足踏みを 9 s → 停止。★足踏みは可視化だけの試作で、static_walk には無い',
@@ -136,18 +140,18 @@ def _stick_profile(t: float) -> tuple:
     if t < 0.5:
         return (0.0, 0.0)
     if t < 2.5:
-        return (0.08, 0.0)
+        return (0.028, 0.0)
     if t < 4.5:
-        return (0.10, -0.05)
+        return (0.035, -0.014)
     if t < 6.5:
-        return (0.06, 0.05)
+        return (0.021, 0.014)
     return (0.0, 0.0)
 
 
 def _march_mix_profile(t: float) -> tuple:
     march = 0.5 <= t < 10.5
-    vx = 0.10 if 2.5 <= t < 6.0 else 0.0
-    return (vx, 0.0, march)
+    sx = 0.035 if 2.5 <= t < 6.0 else 0.0
+    return (sx, 0.0, march)
 
 
 def _r(v: Optional[float], nd: int = 4):
@@ -166,8 +170,8 @@ def record_scenario(sc: Scenario, params: Optional[GaitParams] = None,
     rel = []                   # 到達の判定用: 骨盤から見た足先 [mm] (L, R)
     cols = {k: [] for k in (
         't', 'st', 'ph', 'sup', 'stop', 'lock',
-        'cx', 'cy',            # 生指令 (ジョイスティック)
-        'vx', 'vy',            # 整形後
+        'cx', 'cy',            # 生指令 (ジョイスティック)。歩幅 [m/歩]
+        'sx', 'sy',            # 整形後の歩幅
         'xix', 'xiy', 'comx', 'comy', 'zx', 'zy',
         'lfx', 'lfy', 'lfz', 'rfx', 'rfy', 'rfz',
         'pnx', 'pny', 'plx', 'ply', 'bx', 'by', 'xex', 'xey',
@@ -210,8 +214,8 @@ def record_scenario(sc: Scenario, params: Optional[GaitParams] = None,
         cols['sm'].append(_r(support_margin(o, sp)) if static else None)
         cols['cx'].append(_r(raw[0]))
         cols['cy'].append(_r(raw[1]))
-        cols['vx'].append(_r(o.v[0]))
-        cols['vy'].append(_r(o.v[1]))
+        cols['sx'].append(_r(o.step[0]))
+        cols['sy'].append(_r(o.step[1]))
         cols['xix'].append(_r(o.xi[0]))
         cols['xiy'].append(_r(o.xi[1]))
         cols['comx'].append(_r(o.com[0]))
@@ -243,7 +247,7 @@ def record_scenario(sc: Scenario, params: Optional[GaitParams] = None,
         steps.append({
             'i': r.step_idx, 'mode': r.mode, 'sup': r.support,
             't0': _r(r.t_start, 3), 't1': _r(r.t_end, 3),
-            'v': [_r(r.v[0]), _r(r.v[1])],
+            'step': [_r(r.step[0]), _r(r.step[1])],
             'psup': [_r(r.p_support[0]), _r(r.p_support[1])],
             'pnom': [_r(r.p_nom[0]), _r(r.p_nom[1])] if r.p_nom else None,
             'pland': [_r(r.p_land[0]), _r(r.p_land[1])] if r.p_land else None,
@@ -270,14 +274,16 @@ def build_dataset(scenarios: Optional[List[Scenario]] = None,
     p = params or GaitParams()
     sp = sparams or StaticGaitParams()
     scs = scenarios or default_scenarios()
-    b_ss = 0.10 * p.t_step / (p.e_wt - 1.0)
+    # 前後の定常 DCM オフセット b = L/(e^{ωT}-1) (両足支持なしの式)。歩幅は step_max の前後
+    b_ss = p.step_max[0] / (p.e_wt - 1.0)
     chk = check_static_gait(sp)
     return {
         'params': p.to_dict(),
         'derived': {
             'omega': round(p.omega, 4),
             'e_wt': round(p.e_wt, 2),
-            'b_x_at_0.10': round(b_ss, 5),
+            'b_x_at_step_max': round(b_ss, 5),
+            'step_period': round(p.step_period, 4),
             'b_y_lateral': round(p.foot_spacing / (p.e_wt + 1.0), 5),
         },
         'static': {

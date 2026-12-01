@@ -9,10 +9,20 @@ docs/ros2_walk_implementation.pdf の §3〜§5 を、次の方針で実装し�
   骨盤直下を原点、x 前、y 左) で全量を持ち、支持足位置 p_i を変数として扱う。
   可視化とオドメトリがそのまま取れる利点もある。回転を入れる段になったら、
   この層の外に式 (3) の乗り換えを足す。
-* **IMU・状態推定なし** の純フィードフォワード。ξ に入れるのは常に計画値で、
-  文書 §3.4 の「ξ の出どころ」スイッチの片側だけを実装した形。式は同じなので、
-  推定器ができたら ξ̂ を差し込むだけで踏み出し補正になる。
-* 乱数も時計も持たず、update(vx, vy, dt) の入力列だけで決定的に動く (文書 §1.3)。
+* 推定 ξ による踏み出し補正 (文書 §4.5 式 48〜50) は **入力 xi_fb** で受ける。
+  xi_fb は「推定した ξ̂ − 計画の ξ」にゲインを掛けたもの [m] で、推定器は外 (motion
+  ノードの dcm_estimator) にある。通常歩の着地点を決めるときだけ、計画の ξ に xi_fb を
+  足して歩の終わりの ξ を予測する (式 48)。着地点の式 (式 10) はそのままなので、ずれが
+  そのまま着地点のずらしになる (式 50)。**xi_fb = (0, 0) なら純フィードフォワードで、
+  数値も従来と 1 ビットも変わらない。**
+  着地の瞬間に、計画の ξ を同じ xi_fb だけ付け直す (xi_shift に累計を出す)。着地点は
+  このずれを見込んで決めてあるので、新しい支持足から見た ξ が名目の b に戻る。付け直さ
+  ないと、次の歩で計画側から見て ξ − p ≠ b になり、FF の補正 (k_dcm の項) がずらしを
+  e^{ωT} 倍で打ち消しに行って計画が発散する。重心は ẋ = ω(ξ − x) で ξ を追うので、
+  付け直しても骨盤 (= 重心) の指令は跳ばない。停止準備歩・停止の歩・START では使わない。
+* 乱数も時計も持たず、update(sx, sy, dt) の入力列だけで決定的に動く (文書 §1.3)。
+* **指令は歩幅 (sx, sy) [m/歩]** (2026-09-26 から。それまでは速度 v で歩幅 = v·t_step)。
+  文書の式は L = v·T と書いてあるところを、指令の L をそのまま使う。
 
 歩数の添字は文書と同じで、歩 i は支持足 p_i の上で ξ が進み、遊脚が p_{i+1} へ
 着地して終わる。
@@ -121,7 +131,7 @@ class WalkOutputs:
     support: int = 0              # +1 左足支持 / -1 右足支持 / 0 両足
     double_support: bool = False  # 歩の頭 (または停止) の両足支持で ZMP を移している最中か
     ds_elapsed: float = 0.0       # その両足支持の経過時間 [s] (両足支持でなければ 0)
-    v: tuple = (0.0, 0.0)         # 整形後の指令 (式 1, 2)
+    step: tuple = (0.0, 0.0)      # 整形後の歩幅指令 [m/歩] (式 1, 2 を歩幅で)
     xi: tuple = (0.0, 0.0)        # DCM ξ
     com: tuple = (0.0, 0.0)       # 重心 x_C (水平成分)
     zmp: tuple = (0.0, 0.0)       # ZMP 参照 p
@@ -138,6 +148,9 @@ class WalkOutputs:
     clamp_box: Optional[tuple] = None  # (xmin, xmax, ymin, ymax) 世界座標
     locked: bool = False              # φ_lock を過ぎて着地点を凍結したか
     stopping: bool = False            # この歩が足を揃える最後の歩か
+    # 着地のたびに計画の ξ を推定へ付け直した量の累計 [m] (xi_fb の足し込み)。
+    # 推定器が「遅らせた計画の ξ」と比べるとき、付け直しぶんをずらすのに使う
+    xi_shift: tuple = (0.0, 0.0)
 
     def foot_targets_pelvis(self) -> dict:
         """骨盤水平座標系 {L} での足先目標 (今後の IK 接続用)。"""
@@ -157,7 +170,7 @@ class StepRecord:
     t_start: float
     support: int
     mode: str                 # 'walk' / 'prep' (停止準備) / 'stop' (足を揃える)
-    v: tuple
+    step: tuple               # 整形後の歩幅指令 [m/歩]
     p_support: tuple
     p_nom: tuple = None
     p_land: tuple = None
@@ -167,7 +180,7 @@ class StepRecord:
 
 
 class WalkEngine:
-    """update(vx, vy, dt) を回すだけの決定的な歩行計画器。"""
+    """update(sx, sy, dt) を回すだけの決定的な歩行計画器。sx, sy は歩幅 [m/歩]。"""
 
     def __init__(self, params: Optional[GaitParams] = None):
         self.p = params or GaitParams()
@@ -180,7 +193,7 @@ class WalkEngine:
         self.t = 0.0
         self.state = IDLE
         self.step_idx = 0
-        self.v = [0.0, 0.0]               # 整形後の指令
+        self.step = [0.0, 0.0]            # 整形後の歩幅指令 [m/歩]
         self.foot = {LEFT: [0.0, +w2], RIGHT: [0.0, -w2]}   # 接地位置 (x, y)
         self.sup = LEFT                   # 支持足 (STEP 中のみ意味を持つ)
         self.xi = [0.0, 0.0]
@@ -200,6 +213,10 @@ class WalkEngine:
         self.stopping = False             # いまの歩が足を揃える最後の歩か
         self.stop_prep = False            # 次の歩で足を揃える (この歩は準備歩)
         # 両足支持 (ds_time > 0)。STEP の頭と、STOP の頭 (最後の両足支持) で使う
+        self.step_mode = 'walk'           # いまの歩のモード ('walk' / 'prep' / 'stop')
+        # 推定 ξ のずれ (ゲインを掛けたもの)。update() の引数を周期ごとに入れ直す
+        self.xi_fb = [0.0, 0.0]
+        self.xi_shift = [0.0, 0.0]        # 着地で計画の ξ を付け直した量の累計
         self.in_ds = False
         self.ds_t = 0.0                   # 両足支持の経過時間
         self.ds_from = [0.0, 0.0]         # ZMP の出発点
@@ -208,18 +225,18 @@ class WalkEngine:
         self.steps: List[StepRecord] = []  # 歩の履歴 (可視化用)
 
     # ------------------------------------------------------------ 指令の整形
-    def _shape_cmd(self, vx: float, vy: float, dt: float):
-        """式 (1) の飽和+レート制限と、式 (2) を斜め歩きに読み替えた楕円制限。"""
+    def _shape_cmd(self, sx: float, sy: float, dt: float):
+        """式 (1) の飽和+レート制限と、式 (2) を斜め歩きに読み替えた楕円制限 (歩幅で)。"""
         p = self.p
-        vx = _clamp(vx, -p.v_max[0], p.v_max[0])
-        vy = _clamp(vy, -p.v_max[1], p.v_max[1])
+        sx = _clamp(sx, -p.step_max[0], p.step_max[0])
+        sy = _clamp(sy, -p.step_max[1], p.step_max[1])
         # 前進と横移動の同時要求で遊脚の到達域 (文書式 18) を超えないよう楕円で縮める
-        s = math.hypot(vx / p.v_max[0], vy / p.v_max[1])
+        s = math.hypot(sx / p.step_max[0], sy / p.step_max[1])
         if s > 1.0:
-            vx /= s
-            vy /= s
-        for k, (v_in, a) in enumerate(zip((vx, vy), p.a_max)):
-            self.v[k] += _clamp(v_in - self.v[k], -a * dt, a * dt)
+            sx /= s
+            sy /= s
+        for k, (s_in, r) in enumerate(zip((sx, sy), p.step_rate)):
+            self.step[k] += _clamp(s_in - self.step[k], -r * dt, r * dt)
 
     # ------------------------------------------------- 1 歩のパラメータ (文書 §3)
     def _step_params(self):
@@ -230,8 +247,7 @@ class WalkEngine:
         b_next は次の支持足でのオフセット b_{i+1} (式 10 に使う)。
         """
         p = self.p
-        lx = self.v[0] * p.t_step
-        ly = self.v[1] * p.t_step
+        lx, ly = self.step                                # 歩幅 (文書は L = v·T)
         w = p.foot_spacing
         s_next = -self.sup
         px, py = self.foot[self.sup]
@@ -253,8 +269,7 @@ class WalkEngine:
         c_after はその次の歩の終わりの名目 (p_{i+1} から見た c_{i+2})。
         """
         p = self.p
-        lx = self.v[0] * p.t_step
-        ly = self.v[1] * p.t_step
+        lx, ly = self.step
         w = p.foot_spacing
         s_next = -self.sup
         px, py = self.foot[self.sup]
@@ -282,10 +297,15 @@ class WalkEngine:
         self.clamp_box = (xmin, xmax, ymin, ymax)
         return [_clamp(p_land[0], xmin, xmax), _clamp(p_land[1], ymin, ymax)]
 
-    def _predict_xi_eos(self):
-        """式 (9)。歩の終端の ξ 予測 (計画値なので閉形式で厳密)。"""
+    def _predict_xi_eos(self, fb=False):
+        """式 (9)。歩の終端の ξ 予測 (計画値なので閉形式で厳密)。
+
+        fb=True なら計画の ξ に推定のずれ xi_fb を足してから進める (文書式 48)。
+        ずれの伝播は ξ に線形なので、両足支持で ZMP が動いていても同じ式でよい。
+        """
         p = self.p
         sx, sy = self.foot[self.sup]
+        f = self.xi_fb if fb else (0.0, 0.0)
         if self.in_ds:
             # 両足支持の残りを閉形式で進めてから、単脚支持 Ts を丸ごと進める
             w = p.omega
@@ -293,11 +313,11 @@ class WalkEngine:
             out = []
             for k, s in enumerate((sx, sy)):
                 v = self.ds_rate[k] / w
-                rel_d = v + (self.xi[k] - self.zmp[k] - v) * e_rem   # ξ(Td) - p_i
+                rel_d = v + (self.xi[k] + f[k] - self.zmp[k] - v) * e_rem   # ξ(Td) - p_i
                 out.append(s + rel_d * p.e_wt)
             return out
         e = math.exp(p.omega * (p.t_step - self.t_local))
-        return [sx + (self.xi[0] - sx) * e, sy + (self.xi[1] - sy) * e]
+        return [sx + (self.xi[0] + f[0] - sx) * e, sy + (self.xi[1] + f[1] - sy) * e]
 
     def _update_landing(self):
         """式 (9)〜(11)。φ_lock までは毎周期呼んで着地点を更新する。"""
@@ -306,7 +326,7 @@ class WalkEngine:
             # 次の歩の終わりで定常解に戻る着地点 (モジュール docstring)。
             # ずれの吸収に要るずらしは e^{ωTd}/κ 倍になる
             p_nom, c_next, _ = self._step_params_ds()
-            xi_eos = self._predict_xi_eos()
+            xi_eos = self._predict_xi_eos(fb=True)
             ed, kappa, _, _ = p.ds_consts()
             s = self.foot[self.sup]
             g = p.k_dcm * ed / kappa
@@ -317,9 +337,9 @@ class WalkEngine:
             self.p_land = self._clamp_landing(raw, p_nom)
             return
         p_nom, _, b = self._step_params()
-        xi_eos = self._predict_xi_eos()
+        xi_eos = self._predict_xi_eos(fb=True)
         # 式 (10): 名目終端 ξ からのずれを着地点で吸収する (計画では START の
-        # 過渡と指令変化がここに現れる)
+        # 過渡と指令変化が、推定 ξ を入れれば実機のずれもここに現れる)
         raw = [p_nom[k] + p.k_dcm * (xi_eos[k] - (p_nom[k] + b[k])) for k in (0, 1)]
         self.p_nom = p_nom
         self.b_next = b
@@ -408,7 +428,7 @@ class WalkEngine:
         swing = -self.sup
         self.swing_r0 = list(self.foot[swing])   # いま床を離れる足の現在位置
         self.swing_z = 0.0
-        v_small = math.hypot(*self.v) < p.v_stop_eps
+        v_small = math.hypot(*self.step) < p.step_stop_eps
         if self.stop_prep:
             # 準備歩の次 = 足を揃える最後の歩。ここまで来たら指令が復活しても
             # 完了させる (途中復帰は ξ の整合が崩れて発散するため。歩き直しは
@@ -428,9 +448,10 @@ class WalkEngine:
             mode = 'walk'
             self.stopping = False
             self._update_landing()
+        self.step_mode = mode
         self.steps.append(StepRecord(
             step_idx=self.step_idx, t_start=self.t, support=self.sup,
-            mode=mode, v=tuple(self.v),
+            mode=mode, step=tuple(self.step),
             p_support=tuple(self.foot[self.sup])))
 
     def _finish_step_record(self):
@@ -506,10 +527,16 @@ class WalkEngine:
             self.com[k] += w * (self.xi[k] - self.com[k]) * dt
 
     # ------------------------------------------------------------------- 本体
-    def update(self, vx_cmd: float, vy_cmd: float, dt: float,
-               estop: bool = False) -> WalkOutputs:
+    def update(self, sx_cmd: float, sy_cmd: float, dt: float,
+               estop: bool = False, xi_fb=(0.0, 0.0)) -> WalkOutputs:
+        """1 周期進める。sx_cmd, sy_cmd は歩幅 [m/歩] (前 +x / 左 +y)。
+
+        xi_fb は推定 ξ と計画 ξ のずれにゲインを掛けたもの [m] (モジュール docstring)。
+        (0, 0) なら純フィードフォワード。
+        """
         self.t += dt
-        self._shape_cmd(vx_cmd, vy_cmd, dt)
+        self.xi_fb = [float(xi_fb[0]), float(xi_fb[1])]
+        self._shape_cmd(sx_cmd, sy_cmd, dt)
 
         if estop:
             self.state = ESTOP
@@ -537,7 +564,7 @@ class WalkEngine:
         self.p_nom = self.p_land = self.b_next = self.xi_eos = None
         self.clamp_box = None
         self.stopping = False
-        if math.hypot(*self.v) >= p.v_start_eps:
+        if math.hypot(*self.step) >= p.step_start_eps:
             self._enter_start()
 
     def _enter_start(self):
@@ -547,9 +574,9 @@ class WalkEngine:
         出すと 1 歩目が閉じる方向になり狭い内側クランプに当たる)。
         既定 (前後のみ) は文書どおり左支持・右足から。
         """
-        vy = self.v[1]
-        if abs(vy) > 1e-6:
-            self.sup = RIGHT if vy > 0 else LEFT   # 遊脚 = 進行方向側
+        sy = self.step[1]
+        if abs(sy) > 1e-6:
+            self.sup = RIGHT if sy > 0 else LEFT   # 遊脚 = 進行方向側
         else:
             self.sup = LEFT
         self.state = START
@@ -601,7 +628,7 @@ class WalkEngine:
         elif self.t_local > p.start_pushoff_max:
             # 押し出し切れず。実機では異常だが、計画では静かに立位へ戻す
             self.state = STOP
-        elif math.hypot(*self.v) < p.v_stop_eps:
+        elif math.hypot(*self.step) < p.step_stop_eps:
             self.state = STOP           # 押し出し中に指令が消えた
 
     # ------------------------------------------------------------------ STEP
@@ -643,6 +670,14 @@ class WalkEngine:
         self.foot[swing][0] = self.p_land[0]
         self.foot[swing][1] = self.p_land[1]
         self.swing_z = 0.0
+        if self.step_mode == 'walk':
+            # 計画の ξ を推定へ付け直す (モジュール docstring)。着地点は同じずれを見込んで
+            # 決めてあるので、新しい支持足から見た ξ が名目に戻る
+            for k in (0, 1):
+                self.xi[k] += self.xi_fb[k]
+                self.xi_shift[k] += self.xi_fb[k]
+        # この周期の残り (次の歩の着地点の計算) で同じずれを二度使わない
+        self.xi_fb = [0.0, 0.0]
         if self.stopping:
             self.state = STOP
             self.p_nom = self.p_land = self.b_next = self.xi_eos = None
@@ -670,7 +705,7 @@ class WalkEngine:
         if dist > p.stop_outside_eps:
             # 収束できない。ξ に近い側を支持足にしてもう 1 歩 (計画では通常来ない)
             self.sup = self._nearer_foot(self.xi)
-            self.v = [0.0, 0.0]
+            self.step = [0.0, 0.0]
             self._enter_step()
             return
         self.zmp = proj                  # ZMP を ξ に置く → ξ は動かない
@@ -718,7 +753,7 @@ class WalkEngine:
             support=(self.sup if in_step and not in_ds else 0),
             double_support=in_ds,
             ds_elapsed=(self.ds_t if in_ds else 0.0),
-            v=tuple(self.v), xi=tuple(self.xi), com=tuple(self.com),
+            step=tuple(self.step), xi=tuple(self.xi), com=tuple(self.com),
             zmp=tuple(self.zmp), left_foot=lf, right_foot=rf,
             pelvis=(self.com[0], self.com[1], self.p.z_c),
             p_nom=tuple(self.p_nom) if self.p_nom else None,
@@ -726,4 +761,5 @@ class WalkEngine:
             b_next=tuple(self.b_next) if self.b_next else None,
             xi_eos=tuple(self.xi_eos) if self.xi_eos else None,
             clamp_box=self.clamp_box,
-            locked=self.locked, stopping=self.stopping or self.stop_prep)
+            locked=self.locked, stopping=self.stopping or self.stop_prep,
+            xi_shift=tuple(self.xi_shift))

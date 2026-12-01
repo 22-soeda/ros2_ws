@@ -93,9 +93,9 @@ struct WalkSetup
 /// 選んだほうの計画器だけを回す。
 ///
 /// 足踏み (march) について:
-///   指令が小さいと計画器は歩き出さず (v_start_eps)、歩の境界で止まる (v_stop_eps)。
+///   指令が小さいと計画器は歩き出さず (step_start_eps)、歩の境界で止まる (step_stop_eps)。
 ///   march の間はこの 2 つのしきい値だけを無効にするので、**指令 0 のままその場で
-///   歩を踏み続ける** (歩幅は v·T なので 0)。計画の幾何は何も変えないから、
+///   歩を踏み続ける** (指令は歩幅なので 0)。計画の幾何は何も変えないから、
 ///   入れ切りしても足先は跳ばない。既定は false。
 ///   同じ包みが Python 版 (roboone_viz/record.py の MarchWalkEngine) と
 ///   JS 版 (template.html の MarchWalkEngineJS) にあり、walk_core 本体 (3 実装照合の
@@ -108,10 +108,10 @@ public:
   void configure(const WalkSetup & s)
   {
     mode_ = s.mode;
-    eps_[0][0] = s.gait.v_start_eps;
-    eps_[0][1] = s.gait.v_stop_eps;
-    eps_[1][0] = s.stat.v_start_eps;
-    eps_[1][1] = s.stat.v_stop_eps;
+    eps_[0][0] = s.gait.step_start_eps;
+    eps_[0][1] = s.gait.step_stop_eps;
+    eps_[1][0] = s.stat.step_start_eps;
+    eps_[1][1] = s.stat.step_stop_eps;
     dyn_ = rwc::WalkEngine(s.gait);
     stat_ = rwc::StaticWalkEngine(s.stat);
     applyMarch();          // configure でエンジンを作り直すので入れ直す
@@ -129,9 +129,14 @@ public:
   }
   bool march() const {return march_;}
 
-  rwc::WalkOutputs update(double vx, double vy, double dt)
+  /// sx, sy は歩幅 [m/歩]。xi_fb は推定 ξ のずれにゲインを掛けたもの [m]
+  /// (dcm_estimator.hpp)。**使うのは動歩行だけ**（静歩行は 1 歩ごとに静止するので踏み出し
+  /// 補正を持たない）。(0, 0) なら純フィードフォワード。
+  rwc::WalkOutputs update(
+    double sx, double sy, double dt, const rwc::Vec2 & xi_fb = rwc::Vec2{0.0, 0.0})
   {
-    return mode_ == WalkMode::Static ? stat_.update(vx, vy, dt) : dyn_.update(vx, vy, dt);
+    return mode_ == WalkMode::Static ? stat_.update(sx, sy, dt) :
+           dyn_.update(sx, sy, dt, false, xi_fb);
   }
 
   /// 立位・原点へ戻す（技や脱力で歩行を打ち切ったとき）。
@@ -152,7 +157,7 @@ private:
   WalkMode mode_ = WalkMode::Dynamic;
   bool march_ = false;
   //! configure() で受け取った素のしきい値 [動歩行/静歩行][start/stop]
-  double eps_[2][2] = {{0.005, 0.010}, {0.005, 0.010}};
+  double eps_[2][2] = {{0.003, 0.006}, {0.003, 0.006}};
   rwc::WalkEngine dyn_{rwc::GaitParams{}};
   rwc::StaticWalkEngine stat_{rwc::StaticGaitParams{}};
 };

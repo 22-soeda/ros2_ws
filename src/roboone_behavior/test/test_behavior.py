@@ -15,6 +15,8 @@ docs/behavior_planning.pdf §6.2 の「観測列を与えれば決定的に動�
     §4.8  先読みで縁へ向かう成分だけ削る。中央へ戻る成分は削らない（変更点）
     §4.9  10 秒以上前後左右に移動しない状態を作らない（規則 10.3(d)）
     §4.5  しゃがみを含む技のあとは 3 歩以上歩く（規則 10.2(l)）
+    狙い  相手のいる側の腕で、拳の線が相手を通る腰の角度を付けて出す。
+          正面から ±45 deg（の内側 40）を超えて突かない。技の間は観測を捨てる
 
 ROS は要らない。roboone_perception の test_detect.py と同じで、計算部分だけを
 直接叩く。
@@ -23,13 +25,14 @@ ROS は要らない。roboone_perception の test_detect.py と同じで、計�
 import math
 
 import pytest
-from roboone_behavior.behavior import (APPROACH, BehaviorCore, BehaviorParams,
+from roboone_behavior.behavior import (aim_angles, APPROACH, BehaviorCore,
+                                       BehaviorParams, choose_arm,
                                        distance_to_edge, EDGE, ENGAGE,
                                        FallenDetector, KIND_HUMAN,
                                        KIND_ROBOT_FALLEN, KIND_ROBOT_STANDING,
-                                       Observation, OpponentTracker,
-                                       ray_to_edge, RETREAT, RingPose, SEARCH,
-                                       WAIT)
+                                       LEFT, Observation, OpponentTracker,
+                                       ray_to_edge, RETREAT, RIGHT, RingPose,
+                                       SEARCH, STATUS_OK, WAIT)
 import sim as S
 
 DT = 0.05
@@ -314,6 +317,7 @@ def test_crouch_technique_forces_three_steps_before_the_next_one():
     p.robot.start_x, p.robot.start_y, p.robot.start_yaw = -0.6, 0.0, 0.0
     p.robot.techniques = ['squat_punch']
     p.robot.crouch_techniques = ['squat_punch']
+    p.robot.aim = False            # 技の列を順に出す形で見る (狙うと punch_r/l になる)
     c = BehaviorCore(p)
     s = S.Scene(c, opponent=(0.0, 0.0))
     s.run(12.0)
@@ -426,3 +430,143 @@ def test_holds_still_while_motion_cannot_walk():
     s.motion_state = 'HOLD'
     s.run(2.0)
     assert c.state == APPROACH and c.pose.x > -1.2
+
+
+# ============================================================ 狙い (aim.py)
+def _aim_deg(motion):
+    """技名@角度 を分ける。例 punch_l@8.3 → (punch_l, 8.3)。"""
+    name, _, deg = motion.partition('@')
+    return name, float(deg)
+
+
+def _obs(xy, busy=False, dt=DT):
+    """相手が機体座標 xy に見えている 1 周期ぶんの観測。"""
+    o = Observation(dt=dt, autonomy=True, motion_state='HOLD', motion_busy=busy)
+    o.opponent_fresh = True
+    o.opponent_status = STATUS_OK
+    o.opponent_xy = xy
+    o.opponent_top, o.opponent_width = 0.35, 0.20
+    o.opponent_kind = KIND_ROBOT_STANDING
+    return o
+
+
+def _polar(rng, deg):
+    a = math.radians(deg)
+    return (rng * math.cos(a), rng * math.sin(a))
+
+
+def test_fist_line_passes_through_the_target():
+    """ψ を付けて腰を回すと、肩から前へ伸ばした拳の線が相手を通ること。"""
+    s = 0.10
+    for rng, deg in ((0.27, 0.0), (0.30, 25.0), (0.45, -30.0), (0.27, 40.0)):
+        x, y = _polar(rng, deg)
+        for side, psi in zip((RIGHT, LEFT), aim_angles(x, y, s)):
+            sh = -s if side == RIGHT else s          # 肩の横位置（腰を回す前）
+            px, py = -sh * math.sin(psi), sh * math.cos(psi)
+            fx, fy = math.cos(psi), math.sin(psi)
+            # 肩から相手へのベクトルと拳の向きの外積 = 線からの横のずれ
+            assert fx * (y - py) - fy * (x - px) == pytest.approx(0.0, abs=1e-12)
+            # 相手は拳の前方にある（後ろ向きに突かない）
+            assert fx * (x - px) + fy * (y - py) > 0.0
+
+
+def test_arm_on_the_opponent_side_is_chosen():
+    """相手が左なら左、右なら右。|ψ| の小さい方がそのまま相手のいる側になる。"""
+    x, y = _polar(0.30, 20.0)
+    side, psi = choose_arm(x, y, 0.10, math.radians(5.0))
+    assert side == LEFT and abs(psi) < math.radians(5.0)
+    side, psi = choose_arm(x, -y, 0.10, math.radians(5.0))
+    assert side == RIGHT and abs(psi) < math.radians(5.0)
+    # 正面は prefer のまま（呼ぶ側が交互に回す）
+    for prefer in (RIGHT, LEFT):
+        assert choose_arm(0.30, 0.0, 0.10, math.radians(5.0), prefer)[0] == prefer
+
+
+@pytest.mark.parametrize('deg, arm', [(30.0, 'punch_l'), (-30.0, 'punch_r')])
+def test_engage_punches_with_the_arm_on_the_opponent_side(deg, arm):
+    """間合いの中、斜め前の相手に、その側の腕で腰の角度を付けて撃つ。"""
+    c = core(start_x=0.0, start_y=0.0, start_yaw=0.0)
+    xy = _polar(0.27, deg)
+    cmd = c.update(_obs(xy))
+    assert cmd.state == ENGAGE and cmd.motion is not None
+    name, psi = _aim_deg(cmd.motion)
+    want = aim_angles(xy[0], xy[1], c.p.robot.shoulder_offset)[0 if arm == 'punch_r' else 1]
+    assert name == arm
+    assert psi == pytest.approx(math.degrees(want), abs=0.06)   # 小数 1 桁で送る
+    # 相手が斜め 30 deg でも、腰は正面から 10 deg 足らずで済む
+    assert abs(psi) < 10.0
+
+
+def test_never_strikes_beyond_the_rule_angle():
+    """当てる瞬間の腰の角度が 40 deg (規則 45 - 余裕 5) を超える相手には撃たない。"""
+    c = core(start_x=0.0, start_y=0.0, start_yaw=0.0)
+    lim = math.degrees(c.p.match.attack_half_angle - c.p.tune.aim_margin)
+    assert lim == pytest.approx(40.0)
+    xy = _polar(0.27, 75.0)          # 左腕でも ψ = 75 - 21.7 = 53 deg
+    for _ in range(20):
+        cmd = c.update(_obs(xy))
+        assert cmd.state != ENGAGE and cmd.motion is None
+    # 撃つ位置なら、どの方位でも |ψ| は上限の内側
+    for deg in range(-60, 61, 5):
+        c = core(start_x=0.0, start_y=0.0, start_yaw=0.0)
+        cmd = c.update(_obs(_polar(0.27, float(deg))))
+        if cmd.motion:
+            assert abs(_aim_deg(cmd.motion)[1]) <= lim + 1e-6
+
+
+def test_front_opponent_gets_alternating_arms():
+    """正面の相手には左右を交互に出す。"""
+    c = core(start_x=0.0, start_y=0.0, start_yaw=0.0)
+    names = []
+    busy = 0
+    for _ in range(400):
+        cmd = c.update(_obs((0.27, 0.0), busy=busy > 0))
+        if cmd.motion:
+            names.append(_aim_deg(cmd.motion)[0])
+            busy = 20
+        elif busy:
+            busy -= 1
+    assert len(names) >= 3
+    assert all(a != b for a, b in zip(names, names[1:]))
+
+
+def test_observations_are_dropped_while_the_waist_turns():
+    """技の再生中と終わってから motion_blank_after は、観測で追跡を動かさない。
+
+    カメラは胴に付いていて腰と一緒に回るので、その間の /opponent は機体の正面から
+    見た位置ではない。技が長くても見失い扱いで軌跡を捨てないこと。
+    """
+    c = core(start_x=0.0, start_y=0.0, start_yaw=0.0)
+    cmd = c.update(_obs((0.27, 0.0)))
+    assert cmd.motion                               # 撃った
+    held = c.tracker.pos
+    for _ in range(40):                             # 2.0 s 再生。見える位置は腰と一緒に振れる
+        c.update(_obs((0.25, 0.12), busy=True))
+        assert c.tracker.pos == held
+    assert c.tracker.active and c.tracker.visible   # 見失い扱いになっていない
+    n_blank = int(round(c.p.tune.motion_blank_after / DT))
+    for _ in range(n_blank - 1):                    # 終わった直後も捨てる
+        c.update(_obs((0.25, 0.12)))
+        assert c.tracker.pos == held
+    for _ in range(3):
+        c.update(_obs((0.25, 0.12)))
+    assert c.tracker.pos != held                    # その後は取り込む
+
+
+def test_next_strike_waits_long_enough_to_see_a_knockdown():
+    """技のあと、転倒判定が回るだけ相手を見てから次の技に入る。"""
+    c = core(start_x=0.0, start_y=0.0, start_yaw=0.0)
+    t, busy, fired = 0.0, 0, []
+    for _ in range(200):
+        cmd = c.update(_obs((0.27, 0.0), busy=busy > 0))
+        t += DT
+        if cmd.motion:
+            fired.append(t)
+            busy = 20
+        elif busy:
+            busy -= 1
+    tu = c.p.tune
+    gap = 20 * DT + tu.motion_blank_after + tu.restrike_wait
+    assert len(fired) >= 2
+    assert all(b - a >= gap - 1e-9 for a, b in zip(fired, fired[1:]))
+    assert tu.restrike_wait >= tu.fallen_time
