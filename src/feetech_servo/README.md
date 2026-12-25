@@ -300,15 +300,16 @@ home_deg: 90.0      # 合わせた姿勢を何 deg と呼ぶか（--home-deg。�
 buses:
   - port: /dev/feetech_right
     servos:
-      1:   {home: 2100, offset:    52}   # 184.6 deg
+      1:   {home: 2100}
 ```
 
 **校正したら `colcon build` が必要**（`feetech_goto_test` が読むのは
 `install/.../share/feetech_servo/config/` に入ったコピーのため）。ビルドせずに使うなら
 `feetech_goto_test --home src/feetech_servo/config/servo_home.yaml`。
 
-`home` が原点の生カウント、`offset` は `home - 2048`（中央からのずれ。参考値）。
-使う側は `指令カウント = home + (狙い角[deg] - home_deg) * 4096 / 360`。
+`home` が原点の生カウントです。既存ファイルに `offset` が残っていても読み込みには使わず、
+保存時にも `offset` や軸ごとの角度コメントは出力しません。使う側は
+`指令カウント = home + (狙い角[deg] - home_deg) * 4096 / 360`。
 
 | オプション | 内容 |
 |---|---|

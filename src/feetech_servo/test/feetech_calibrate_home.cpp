@@ -281,10 +281,9 @@ bool save_yaml(
   }
   std::fprintf(
     f,
-    "# サーボの初期位置（原点）オフセット。feetech_calibrate_home が生成（%s）。\n"
+    "# サーボの初期位置（原点）。feetech_calibrate_home が生成（%s）。\n"
     "#\n"
     "#   home   … その軸を狙いの姿勢に合わせたときの生カウント (0-4095)\n"
-    "#   offset … home - %d（中央からのずれ。参考値）\n"
     "#\n"
     "# 使い方（狙いの姿勢を %.1f deg と定義した場合）:\n"
     "#   指令カウント = home + (狙い角[deg] - %.1f) * 4096 / 360\n"
@@ -292,7 +291,7 @@ bool save_yaml(
     "#\n"
     "# 手で合わせ直したくなったら: ros2 run feetech_servo feetech_calibrate_home\n"
     "# （--bus/--id で1軸だけやり直せる。このファイルは軸ごとにマージされる）\n\n",
-    date, kCenter, home_deg, home_deg, home_deg);
+    date, home_deg, home_deg, home_deg);
   std::fprintf(f, "center: %d\n", kCenter);
   std::fprintf(f, "home_deg: %.1f\n\n", home_deg);
   std::fprintf(f, "buses:\n");
@@ -308,9 +307,7 @@ bool save_yaml(
       const int home = a.done ? a.home : a.prev_home;
       char key[8];
       std::snprintf(key, sizeof(key), "%d:", a.id);
-      std::fprintf(
-        f, "      %-4s {home: %4d, offset: %5d}   # %.1f deg%s\n",
-        key, home, home - kCenter, deg_of(home), a.done ? "" : "  (前回の値)");
+      std::fprintf(f, "      %-4s {home: %4d}\n", key, home);
       any = true;
     }
     if (!any) {
