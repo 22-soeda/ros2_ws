@@ -30,7 +30,7 @@
 //
 //     bank_.states()  ->  codec_.decode()  ->  ctrl_.step()  ->  stab_.update()
 //                     ->  dcm_.update() (-> 次の周期の ctrl_ へ)
-//                     ->  codec_.encode(目標, 補正)  ->  bank_.setTargets()
+//                     ->  codec_.encode(目標, 補正)  ->  cmd_delay_.apply()  ->  bank_.setTargets()
 //
 // ===========================================================================
 // スレッドの分け方
@@ -71,6 +71,7 @@
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
 
+#include "roboone_motion/command_delay.hpp"
 #include "roboone_motion/dcm_estimator.hpp"
 #include "roboone_motion/imu_attitude.hpp"
 #include "roboone_motion/motion_config.hpp"
@@ -127,6 +128,8 @@ constexpr const char * kStabFields[] = {
   "board_scale",  // 31 板を出せた割合 [0,1]。1 = そのまま / 0 = 解けないので外した
   "load_R",       // 32 右脚に配った荷重の割合 [0,1]（load_ff.hpp。合計 1。歩行中だけ）
   "load_L",       // 33 左脚 [0,1]。load_ff.sink = 0 でも割合そのものは出る
+  "hip_roll_R",   // 34 [rad] 右股ロール θ2 に足した先回り（load_ff.hpp の HipRollFf）。右は − が外へ開く
+  "hip_roll_L",   // 35 [rad] 左股ロール θ2。左は + が外へ開く
 };
 constexpr std::size_t kStabN = sizeof(kStabFields) / sizeof(kStabFields[0]);
 
@@ -195,6 +198,28 @@ const LoadParam kLoadParams[] = {
     "1 脚あたりの伸ばし量の上限 [mm]"},
   {"load_ff.rate", 0.0, 200.0, &rm::LoadFfParams::rate,
     "伸ばし量の変化の速さの上限 [mm/s]。動歩行は荷重の割合が歩の境界で飛ぶので要る"},
+  {"load_ff.hip_roll", 0.0, 10.0, &rm::LoadFfParams::hip_roll,
+    "支持脚の股ロールの先回り [deg]。その脚の荷重の割合 × この角度だけ、脚を外へ開く向きに"
+    "股ロールの関節角へ足す。荷重で股ロールがたわんで遊脚側の骨盤が下がる分を返す。0 = なし (既定)"},
+  {"load_ff.hip_roll_rate", 0.0, 500.0, &rm::LoadFfParams::hip_roll_rate,
+    "股ロールの先回りの変化の速さの上限 [deg/s]。ds_time > 0 なら hip_roll / ds_time 以上にする"},
+};
+
+/// 関節ごとの指令の遅らせ（command_delay.hpp）。実行中に変えられる。
+struct DelayParam
+{
+  const char * name;
+  double rm::CmdDelayParams::* member;
+  const char * desc;
+};
+constexpr double kDelayMaxMs = 200.0;
+const DelayParam kDelayParams[] = {
+  {"cmd_delay.hip_pitch", &rm::CmdDelayParams::hip_pitch, "股ピッチの指令を遅らせる量 [ms]"},
+  {"cmd_delay.hip_roll", &rm::CmdDelayParams::hip_roll, "股ロールの指令を遅らせる量 [ms]"},
+  {"cmd_delay.hip_yaw", &rm::CmdDelayParams::hip_yaw, "股ヨーの指令を遅らせる量 [ms]"},
+  {"cmd_delay.knee", &rm::CmdDelayParams::knee, "膝の指令を遅らせる量 [ms]"},
+  {"cmd_delay.ankle", &rm::CmdDelayParams::ankle,
+    "足首の指令を遅らせる量 [ms]。2 つのサーボが両方の角に効くので 2 軸まとめて"},
 };
 
 /// /motion/dcm の並び。**順番を変えたら bag を読む側も直す**（名前は layout にも載せる）。
@@ -563,6 +588,14 @@ public:
       }
       RCLCPP_INFO(get_logger(), "踏み出し補正: %s", dcmSummary(dp).c_str());
     }
+    {
+      rm::CmdDelayParams cd;
+      {
+        std::lock_guard<std::mutex> lk(param_mtx_);
+        cd = cmd_delay_params_;
+      }
+      RCLCPP_INFO(get_logger(), "指令の遅らせ: %s", cmdDelayText(cd).c_str());
+    }
 
     publishState();
     RCLCPP_INFO(
@@ -640,9 +673,12 @@ private:
       }
 
       // 2) 状態機械を 1 周期。荷重の前送りは足先目標に入るので step() の前に渡す
+      rm::LoadFfParams lf;
       {
         std::lock_guard<std::mutex> lk(param_mtx_);
         ctrl_.setLoadFf(load_ff_);
+        lf = load_ff_;
+        cmd_delay_.configure(loop_hz_, cmd_delay_params_);
       }
       const rm::MotionController::Tick t =
         ctrl_.step(now, dt, meas.ok ? &meas.pose : nullptr, meas.why, bank_.torqueReady());
@@ -677,8 +713,12 @@ private:
       sin.att = att.valid ? &att : nullptr;
       sin.att_age = imu_age;
       sin.walk = wo;
-      const rm::PoseCorrection & corr = stab_.update(dt, sin);
+      rm::PoseCorrection corr = stab_.update(dt, sin);
       checkImuAlive(att, imu_age);
+      // 股ロールの先回りも IK の後の関節角に足すので、同じ補正に載せて変換層へ渡す
+      // （安定化ではなく荷重の前送り。load_ff.hpp の HipRollFf）
+      hip_roll_ff_.update(wo, lf, dt);
+      for (int s = 0; s < rm::kNumSide; ++s) {corr.hip_roll[s] = hip_roll_ff_.jointOffset(s);}
 
       // 3b) 推定 ξ と踏み出し補正。補正は**次の周期の**歩行計画へ渡す
       //     (この周期の計画はもう回っている。1 周期遅れは推定器が e^{ω dt} で見込む)
@@ -710,15 +750,19 @@ private:
       int dropped = 0;
       double board_scale = 1.0;
       if (t.target) {
-        const rm::PoseCodec::Encoded enc = codec_.encode(*t.target, &corr);
+        rm::PoseCodec::Encoded enc = codec_.encode(*t.target, &corr);
         board_scale = enc.board_scale;
         for (int s = 0; s < rm::kNumSide; ++s) {
           dropped += enc.corr_dropped[s] ? 1 : 0;
           if (!enc.send[s]) {continue;}
+          // 関節ごとの遅らせ（command_delay.hpp）。既定 0 では素通し
+          cmd_delay_.apply(s, enc.counts[s], enc.theta[s]);
           bank_.setTargets(s, enc.counts[s]);
           for (std::size_t j = 0; j < rk::kNumJoints; ++j) {theta_cmd_[s][j] = enc.theta[s][j];}
         }
         arm_cmd_deg_ = enc.arm_deg;
+      } else {
+        cmd_delay_.reset();     // 脱力中。次に指令を出すときは履歴を溜め直す
       }
 
       drain();
@@ -785,6 +829,19 @@ private:
       load_ff_.*l.member = declare_parameter<double>(l.name, load_ff_.*l.member, desc);
     }
 
+    // 関節ごとの指令の遅らせ（command_delay.hpp）。**既定 0 = 今までと同じ動き。**
+    for (const DelayParam & d : kDelayParams) {
+      rcl_interfaces::msg::ParameterDescriptor desc;
+      desc.description = d.desc;
+      rcl_interfaces::msg::FloatingPointRange r;
+      r.from_value = 0.0;
+      r.to_value = kDelayMaxMs;
+      r.step = 0.0;
+      desc.floating_point_range.push_back(r);
+      cmd_delay_params_.*d.member =
+        declare_parameter<double>(d.name, cmd_delay_params_.*d.member, desc);
+    }
+
     for (const DoubleParam & d : kDoubleParams) {
       rcl_interfaces::msg::ParameterDescriptor desc;
       desc.description = d.desc;
@@ -845,14 +902,16 @@ private:
     rm::ImuOptions o;
     rm::LoadFfParams lf;
     rm::DcmParams dp;
+    rm::CmdDelayParams cd;
     {
       std::lock_guard<std::mutex> lk(param_mtx_);
       g = gains_;
       o = imu_opt_;
       lf = load_ff_;
       dp = dcm_params_;
+      cd = cmd_delay_params_;
     }
-    bool touched = false, dcm_touched = false;
+    bool touched = false, dcm_touched = false, delay_touched = false;
     for (const auto & p : ps) {
       const std::string & n = p.get_name();
       if (n == "stab.enable") {
@@ -904,6 +963,18 @@ private:
         d.ref(dp) = p.as_double();
         dcm_touched = true;
       }
+      for (const DelayParam & d : kDelayParams) {
+        if (n != d.name) {continue;}
+        cd.*d.member = p.as_double();
+        delay_touched = true;
+      }
+    }
+    if (delay_touched) {
+      {
+        std::lock_guard<std::mutex> lk(param_mtx_);
+        cmd_delay_params_ = cd;
+      }
+      RCLCPP_INFO(get_logger(), "指令の遅らせ: %s", cmdDelayText(cd).c_str());
     }
     if (dcm_touched) {
       {
@@ -970,16 +1041,46 @@ private:
   /// 荷重の前送りの一行（起動ログと param set の応答に出す）。
   static std::string loadFfText(const rm::LoadFfParams & lf)
   {
-    char buf[160];
+    char buf[320];
+    int n = 0;
     if (!lf.active()) {
-      std::snprintf(buf, sizeof(buf), "なし (load_ff.sink = 0)");
+      n = std::snprintf(buf, sizeof(buf), "なし (load_ff.sink = 0)");
     } else {
-      std::snprintf(
+      n = std::snprintf(
         buf, sizeof(buf),
         "sink %.1fmm (上限 %.1fmm / %.0fmm/s)。支持脚をその分伸ばす。"
         "★起動時の到達域の門はこれを含めずに見ている", lf.sink, lf.clamp, lf.rate);
     }
+    if (n >= 0 && static_cast<std::size_t>(n) < sizeof(buf)) {
+      if (lf.hip_roll == 0.0) {
+        std::snprintf(buf + n, sizeof(buf) - n, " / 股ロールの先回り なし (load_ff.hip_roll = 0)");
+      } else {
+        std::snprintf(
+          buf + n, sizeof(buf) - n, " / 股ロールの先回り 荷重の割合 × %.1fdeg (%.0fdeg/s)",
+          lf.hip_roll, lf.hip_roll_rate);
+      }
+    }
     return buf;
+  }
+
+  /// 指令の遅らせの一行（起動ログと param set の応答に出す）。周期に丸めた値も出す。
+  std::string cmdDelayText(const rm::CmdDelayParams & cd) const
+  {
+    rm::CommandDelay tmp;
+    tmp.configure(loop_hz_, cd);
+    if (!tmp.active()) {return "なし (cmd_delay.* = 0)";}
+    static const char * kName[] = {"股ピッチ", "股ロール", "股ヨー", "膝", "足首"};
+    const double ms_per_tick = 1000.0 / loop_hz_;
+    std::string out;
+    char buf[64];
+    for (std::size_t j = 0; j < 5; ++j) {       // 足首は 2 軸とも同じなので 1 つだけ出す
+      if (tmp.ticks(j) == 0) {continue;}
+      std::snprintf(
+        buf, sizeof(buf), "%s%s %.0fms (%d 周期)", out.empty() ? "" : " / ", kName[j],
+        tmp.ticks(j) * ms_per_tick, tmp.ticks(j));
+      out += buf;
+    }
+    return out;
   }
 
   void onImu(const sensor_msgs::msg::Imu & m)
@@ -1074,7 +1175,8 @@ private:
       static_cast<double>(dropped), ff[0], ff[1],
       c.board[0], c.board[1], board_scale,
       w ? ctrl_.loadShareLast()[rm::kRight] : 0.0,
-      w ? ctrl_.loadShareLast()[rm::kLeft] : 0.0};
+      w ? ctrl_.loadShareLast()[rm::kLeft] : 0.0,
+      hip_roll_ff_.jointOffset(rm::kRight), hip_roll_ff_.jointOffset(rm::kLeft)};
     pub_stab_->publish(m);
   }
 
@@ -1157,7 +1259,8 @@ private:
   /// 記録用の 5 本を出す。**あとから ros2 bag で追えることが目的。**
   ///
   ///   /joint_states           実測の関節角 [rad]（標準の型なので rviz などでも読める）
-  ///   /motion/joint_commands  指令の関節角 [rad]。同じ並び・同じ名前
+  ///   /motion/joint_commands  指令の関節角 [rad]。同じ並び・同じ名前。cmd_delay を
+  ///                           入れたときは遅らせた後の、実際にサーボへ送った値
   ///   /motion/servo_states    サーボ空間。position = 実測カウント /
   ///                           velocity = 目標カウント / effort = 負荷 (-1..1)
   ///   /motion/servo_current   電流 [mA]。position = 区間の有効サンプル数 /
@@ -1310,10 +1413,13 @@ private:
   rm::ImuAttitude imu_;
   double imu_rx_ = 0.0;           //!< 最後に受けた時刻 [s]（steady）
   double imu_rx_lag_ = 0.0;       //!< 受信時刻 - header.stamp [s]
-  std::mutex param_mtx_;          //!< gains_ / imu_opt_ / load_ff_ / dcm_params_（パラメータの callback と control）
+  std::mutex param_mtx_;          //!< gains_ / imu_opt_ / load_ff_ / dcm_params_ / cmd_delay_params_（パラメータの callback と control）
   rm::StabGains gains_;
   rm::ImuOptions imu_opt_;
   rm::LoadFfParams load_ff_;
+  rm::HipRollFf hip_roll_ff_;     //!< 股ロールの先回り。control スレッドだけが触る
+  rm::CmdDelayParams cmd_delay_params_;  //!< 関節ごとの指令の遅らせ [ms]（param_mtx_）
+  rm::CommandDelay cmd_delay_;    //!< control スレッドだけが触る
   rm::Stabilizer stab_;           //!< control スレッドだけが触る
   rm::DcmParams dcm_params_;      //!< 推定 ξ と踏み出し補正の設定（param_mtx_）
   rm::DcmEstimator dcm_;          //!< control スレッドだけが触る

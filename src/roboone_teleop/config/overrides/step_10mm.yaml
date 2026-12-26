@@ -1,0 +1,11 @@
+# スティックを倒し切ったときの前後の歩幅を 10 mm/歩にする差分。ps5_dualsense.yaml の上に重ねる。
+#
+#   ros2 launch roboone_bringup roboone.launch.py \
+#       teleop_overrides:=$HOME/ros2_ws/src/roboone_teleop/config/overrides/step_10mm.yaml
+#
+# MuJoCo のシミュレーション (2026-12-27) で比べた歩幅に合わせたもの。
+# 組み合わせる motion 側の差分は roboone_motion/config/overrides/pure_ff_kp128.yaml。
+/**:
+  ros__parameters:
+    scale:
+      x: 0.010             # m (前後の歩幅。既定 0.020)

@@ -95,7 +95,8 @@ PoseCodec::Encoded PoseCodec::encode(const BodyPose & pose, const PoseCorrection
       FootPose fb = foot[s];
       bodyPitchApply(fb, psi);
       const double * off = (corr && !corr->ankleZero(s)) ? corr->ankle[s] : nullptr;
-      LegSolve r = servoFromFootPose(map_->leg_params(s), fb, servo, theta, off);
+      const double hip_roll = corr ? corr->hip_roll[s] : 0.0;
+      LegSolve r = servoFromFootPose(map_->leg_params(s), fb, servo, theta, off, hip_roll);
       if (!r.ok() && corr) {
         // 補正のせいで解けないなら、補正を外して解き直す（ヘッダ「安定化の補正」）
         fb = pose.foot[s];

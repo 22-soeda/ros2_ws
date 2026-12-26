@@ -3,7 +3,7 @@
 //   ros2 run roboone_motion motion_selftest
 //   ros2 run roboone_motion motion_selftest --motions /tmp/draft.yaml
 //
-// 見るのは 8 つ。どれも「実機で踏むと原因が非常に追いにくい」種類の食い違い。
+// 見るのは 14 項目。どれも「実機で踏むと原因が非常に追いにくい」種類の食い違い。
 //
 //   [1] T ポーズ基準角 [deg] <-> 絶対サーボ角 [rad] <-> 生カウント が一巡すること
 //       (servo_map.hpp の [1][2][3]。config に書く角と機体を流れる角の橋)
@@ -39,6 +39,11 @@
 //  [12] 推定 ξ と踏み出し補正 (dcm_estimator.hpp)。実測が計画どおりなら推定 ξ が計画の ξ に
 //       重なること、胴体の傾き・角速度の向き、遅れて付いてくる実測を delay で合わせられること、
 //       ゲイン・出す条件・上限、着地の付け直しを二重に数えないこと
+//  [13] 股ロールの先回り (load_ff.hpp の HipRollFf)。**足す向き**を順運動学で確かめる
+//       (左 + / 右 − で両脚とも足先が外へ出ること)。荷重の割合 × 角度で出ること、
+//       変化の速さの上限、歩行計画が止まったら 0 へ戻ること、変換層で股ロールに乗ること
+//  [14] 関節ごとの指令の遅らせ (command_delay.hpp)。遅らせた関節だけが N 周期前の値に
+//       なること、足首は 2 軸まとめて遅れること、腕は触らないこと、既定 0 で素通しなこと
 //
 // 落ちたら戻り値 1。config を書き換えたあとに 1 回通しておくところ。
 #include <algorithm>
@@ -52,6 +57,7 @@
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
 
+#include "roboone_motion/command_delay.hpp"
 #include "roboone_motion/dcm_estimator.hpp"
 #include "roboone_motion/imu_attitude.hpp"
 #include "roboone_motion/load_ff.hpp"
@@ -2525,6 +2531,212 @@ int main(int argc, char ** argv)
         fmt(
           "付け直した次の周期にずれは 0 (前 %.2f mm -> %.2g mm)。delay 0.08 の間も二重に数えない",
           before * 1000.0, after * 1000.0));
+    }
+  }
+
+  // =======================================================================
+  // [13] 股ロールの先回り (load_ff.hpp の HipRollFf)
+  // =======================================================================
+  {
+    std::printf("\n[13] 股ロールの先回り (load_ff.hpp の HipRollFf)\n");
+    constexpr double kD2R = M_PI / 180.0;
+    auto outs = [](double zmp_y, double zr, double zl) {
+        rm::rwc::WalkOutputs o;
+        o.right_foot = {0.0, -0.070, zr};
+        o.left_foot = {0.0, 0.070, zl};
+        o.zmp = {0.0, zmp_y};
+        return o;
+      };
+    rm::LoadFfParams p;
+    p.hip_roll = 2.0;
+    p.hip_roll_rate = 1e6;      // 速さの上限を外して、狙いの量そのものを見る
+    rm::HipRollFf hr;
+
+    // (a) 向き。ホーム姿勢の関節角に jointOffset を足し、順運動学で足先の y を見る
+    if (home_ok) {
+      const rm::rwc::WalkOutputs both_down = outs(0.0, 0.0, 0.0);
+      hr.reset();
+      for (int k = 0; k < 2; ++k) {hr.update(&both_down, p, 1.0);}   // 1 deg ずつ開く
+      for (int s = 0; s < rm::kNumSide; ++s) {
+        const rk::LegServoParams & prm = map.leg_params(s);
+        rm::FootPose f = home.foot[s];
+        rm::bodyPitchApply(f, body_pitch);
+        double th[rk::kNumJoints]{};
+        if (rk::ik(prm.leg, f.p, rm::matFromRpy(f.rpy), th, false) != rk::IkStatus::Ok) {
+          check(false, fmt("%s脚: ホーム姿勢が解けない", rm::kSideTag[s]));
+          continue;
+        }
+        rk::Vec3 p0, p1;
+        rk::Mat3 r0, r1;
+        rk::fk(prm.leg, th, p0, r0);
+        th[rk::HIP_ROLL] += hr.jointOffset(s);
+        rk::fk(prm.leg, th, p1, r1);
+        const double dy = p1.y - p0.y;               // [mm] Σ_B の +y が左
+        const double outward = (s == rm::kLeft) ? dy : -dy;
+        check(
+          outward > 3.0 && outward < 6.0,
+          fmt(
+            "%s脚: jointOffset %+.2f deg で足先が外へ %.2f mm 出る (y %+.2f mm)",
+            rm::kSideTag[s], hr.jointOffset(s) / kD2R, outward, dy));
+      }
+    }
+
+    // (b) 荷重の割合 × 角度
+    {
+      const rm::rwc::WalkOutputs o = outs(0.035, 0.0, 0.0);   // 左 0.75 / 右 0.25
+      hr.reset();
+      hr.update(&o, p, 1.0);
+      check(
+        std::abs(hr.open(rm::kLeft) - 1.5 * kD2R) < 1e-12 &&
+        std::abs(hr.open(rm::kRight) - 0.5 * kD2R) < 1e-12 &&
+        hr.jointOffset(rm::kLeft) > 0.0 && hr.jointOffset(rm::kRight) < 0.0,
+        fmt(
+          "両足接地・左 0.75 -> 左 %+.2f / 右 %+.2f deg (左 + / 右 − が外)",
+          hr.jointOffset(rm::kLeft) / kD2R, hr.jointOffset(rm::kRight) / kD2R));
+      const rm::rwc::WalkOutputs single = outs(0.070, 0.0, 0.035);   // 左が浮いている
+      hr.update(&single, p, 1.0);
+      check(
+        std::abs(hr.open(rm::kRight) - 2.0 * kD2R) < 1e-12 && hr.open(rm::kLeft) == 0.0,
+        "片足支持 (右) -> 支持脚に全量 2 deg、遊脚は 0");
+    }
+
+    // (c) 変化の速さの上限と、歩行計画が止まったときに 0 へ戻ること
+    {
+      rm::LoadFfParams q = p;
+      q.hip_roll_rate = 50.0;                    // [deg/s] 200 Hz で 1 周期 0.25 deg
+      const rm::rwc::WalkOutputs single = outs(0.070, 0.0, 0.035);
+      hr.reset();
+      hr.update(&single, q, 0.005);
+      const double one = hr.open(rm::kRight) / kD2R;
+      for (int k = 0; k < 7; ++k) {hr.update(&single, q, 0.005);}
+      const double eight = hr.open(rm::kRight) / kD2R;
+      check(
+        std::abs(one - 0.25) < 1e-9 && std::abs(eight - 2.0) < 1e-9,
+        fmt("50 deg/s: 1 周期で %.2f deg、8 周期で %.2f deg に届く", one, eight));
+      hr.update(nullptr, q, 0.005);
+      const double after1 = hr.open(rm::kRight) / kD2R;
+      for (int k = 0; k < 10; ++k) {hr.update(nullptr, q, 0.005);}
+      check(
+        std::abs(after1 - 1.75) < 1e-9 && hr.open(rm::kRight) == 0.0,
+        fmt("歩行計画が無い周期は 0 へ戻していく (1 周期で %.2f deg、跳ばない)", after1));
+    }
+
+    // (d) 既定 (hip_roll = 0) は何も足さない
+    {
+      rm::LoadFfParams def;
+      const rm::rwc::WalkOutputs single = outs(0.070, 0.0, 0.035);
+      hr.reset();
+      for (int k = 0; k < 100; ++k) {hr.update(&single, def, 0.005);}
+      check(
+        hr.jointOffset(rm::kRight) == 0.0 && hr.jointOffset(rm::kLeft) == 0.0,
+        "既定 (load_ff.hip_roll = 0) では 0 のまま");
+    }
+
+    // (e) 変換層: PoseCorrection::hip_roll は IK の後の股ロールの関節角にそのまま乗る
+    if (home_ok) {
+      rm::PoseCodec codec;
+      codec.configure(&map, body_pitch);
+      const rm::PoseCodec::Encoded e0 = codec.encode(home);
+      rm::PoseCorrection c;
+      c.hip_roll[rm::kLeft] = 0.02;
+      c.hip_roll[rm::kRight] = -0.01;
+      const rm::PoseCodec::Encoded e1 = codec.encode(home, &c);
+      rm::Event ev;
+      while (codec.popEvent(ev)) {}
+      const double d_l = e1.theta[rm::kLeft][rk::HIP_ROLL] - e0.theta[rm::kLeft][rk::HIP_ROLL];
+      const double d_r = e1.theta[rm::kRight][rk::HIP_ROLL] - e0.theta[rm::kRight][rk::HIP_ROLL];
+      const double d_pitch =
+        e1.theta[rm::kLeft][rk::HIP_PITCH] - e0.theta[rm::kLeft][rk::HIP_PITCH];
+      check(
+        !c.zero() && e1.send[rm::kLeft] && e1.send[rm::kRight] &&
+        std::abs(d_l - 0.02) < 1e-12 && std::abs(d_r + 0.01) < 1e-12 &&
+        std::abs(d_pitch) < 1e-12 && e1.counts[rm::kLeft] != e0.counts[rm::kLeft],
+        fmt("股ロールの関節角に乗る (L %+.4f / R %+.4f rad)。ほかの軸は変わらない", d_l, d_r));
+    }
+  }
+
+  // =======================================================================
+  // [14] 関節ごとの指令の遅らせ (command_delay.hpp)
+  // =======================================================================
+  {
+    std::printf("\n[14] 関節ごとの指令の遅らせ (command_delay.hpp)\n");
+    const std::size_t n_arm = 2;
+    // k 周期目の指令: カウントは 100k + j、関節角は k + j/10
+    auto feed = [&](rm::CommandDelay & d, int side, int k, std::vector<int16_t> & c,
+        double th[rk::kNumJoints]) {
+        c.assign(rk::kNumJoints + n_arm, 0);
+        for (std::size_t j = 0; j < c.size(); ++j) {c[j] = static_cast<int16_t>(100 * k + j);}
+        for (std::size_t j = 0; j < rk::kNumJoints; ++j) {th[j] = k + j / 10.0;}
+        d.apply(side, c, th);
+      };
+    std::vector<int16_t> c;
+    double th[rk::kNumJoints];
+
+    {
+      rm::CmdDelayParams p;
+      p.knee = 10.0;
+      rm::CommandDelay d;
+      d.configure(200.0, p);
+      bool ok = d.active() && d.ticks(rk::KNEE) == 2 && d.ticks(rk::HIP_PITCH) == 0;
+      bool early_ok = true;
+      for (int k = 0; k < 6; ++k) {
+        feed(d, rm::kRight, k, c, th);
+        const int src = std::max(0, k - 2);         // 溜まるまではいちばん古い値
+        for (std::size_t j = 0; j < c.size(); ++j) {
+          const int want_k = (j == rk::KNEE) ? src : k;
+          ok = ok && c[j] == static_cast<int16_t>(100 * want_k + j);
+        }
+        ok = ok && std::abs(th[rk::KNEE] - (src + 0.3)) < 1e-12 &&
+          std::abs(th[rk::HIP_ROLL] - (k + 0.1)) < 1e-12;
+        if (k < 2) {early_ok = early_ok && c[rk::KNEE] == static_cast<int16_t>(rk::KNEE);}
+      }
+      check(ok && early_ok, "膝 10 ms (200 Hz で 2 周期): 膝だけ 2 周期前の値、ほかと腕はそのまま");
+
+      // 左は右と別の履歴
+      feed(d, rm::kLeft, 50, c, th);
+      check(
+        c[rk::KNEE] == static_cast<int16_t>(5000 + rk::KNEE),
+        "左右は別の履歴 (左の 1 周期目は左の値)");
+
+      d.reset();
+      feed(d, rm::kRight, 9, c, th);
+      check(
+        c[rk::KNEE] == static_cast<int16_t>(900 + rk::KNEE),
+        "reset の後は履歴を溜め直す (古い指令を出さない)");
+    }
+
+    {
+      rm::CmdDelayParams p;
+      p.ankle = 10.0;
+      rm::CommandDelay d;
+      d.configure(200.0, p);
+      for (int k = 0; k < 4; ++k) {feed(d, rm::kRight, k, c, th);}
+      check(
+        c[rk::ANKLE_PITCH] == static_cast<int16_t>(100 + rk::ANKLE_PITCH) &&
+        c[rk::ANKLE_ROLL] == static_cast<int16_t>(100 + rk::ANKLE_ROLL) &&
+        c[rk::KNEE] == static_cast<int16_t>(300 + rk::KNEE),
+        "足首は 2 軸まとめて遅れる (並列リンクで両方のサーボが両方の角に効くため)");
+    }
+
+    {
+      rm::CommandDelay d;
+      d.configure(200.0, rm::CmdDelayParams{});
+      for (int k = 0; k < 4; ++k) {feed(d, rm::kRight, k, c, th);}
+      bool ident = !d.active();
+      for (std::size_t j = 0; j < c.size(); ++j) {
+        ident = ident && c[j] == static_cast<int16_t>(300 + j);
+      }
+      check(ident, "既定 (cmd_delay.* = 0) は素通し");
+
+      rm::CmdDelayParams p;
+      p.hip_pitch = 7.0;
+      p.knee = 1000.0;
+      d.configure(200.0, p);
+      check(
+        d.ticks(rk::HIP_PITCH) == 1 && d.ticks(rk::KNEE) == rm::CommandDelay::kMaxTicks,
+        fmt(
+          "周期に丸める (7 ms -> %d 周期)、上限で止める (1000 ms -> %d 周期)",
+          d.ticks(rk::HIP_PITCH), d.ticks(rk::KNEE)));
     }
   }
 

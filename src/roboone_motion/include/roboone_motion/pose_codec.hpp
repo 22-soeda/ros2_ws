@@ -52,6 +52,8 @@
 //   ankle        足裏書きの脚だけ、IK の後・足首リンク変換の前に関節角へ足す
 //   board        両脚とも足裏書きのとき、IK の前に両足裏を平面ごと回す
 //                （body_pose.hpp の boardApply）。ankle とは排他
+//   hip_roll     足裏書きの脚だけ、IK の後に股ロールの関節角へ足す。これは安定化ではなく
+//                荷重の前送り（load_ff.hpp の HipRollFf）の出力。上の層に混ぜない理由は同じ
 //
 // **補正を入れると解けない周期は、補正を外して解き直す。** 補正のせいで脚の
 // 指令が止まる（= 前周期で固まる）のは、補正が無いより悪いので。
@@ -88,12 +90,16 @@ struct PoseCorrection
   double board[2]{0.0, 0.0};
   //! 胴体の前傾に足す量 [rad]。body_pitch と同じ向き（+ で前へ倒す）
   double body_pitch = 0.0;
+  //! 股ロールの関節角 θ2 に足す量 [rad]。左脚は +、右脚は − が脚を外へ開く向き
+  //! （load_ff.hpp の HipRollFf）。足裏書きの脚にだけ効く
+  double hip_roll[kNumSide]{0.0, 0.0};
 
   bool ankleZero(int s) const {return ankle[s][0] == 0.0 && ankle[s][1] == 0.0;}
   bool boardZero() const {return board[0] == 0.0 && board[1] == 0.0;}
   bool zero() const
   {
-    return body_pitch == 0.0 && boardZero() && ankleZero(kRight) && ankleZero(kLeft);
+    return body_pitch == 0.0 && boardZero() && ankleZero(kRight) && ankleZero(kLeft) &&
+           hip_roll[kRight] == 0.0 && hip_roll[kLeft] == 0.0;
   }
 };
 

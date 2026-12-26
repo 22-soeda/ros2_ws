@@ -186,6 +186,15 @@ ros2 launch roboone_bringup roboone.launch.py \
   motion_overrides:=~/ros2_ws/src/roboone_motion/config/overrides/pure_ff.yaml
 # 効いたかは起動ログの「安定化: 無効」と /motion/stab で見る
 
+# 脚の全関節 P 128 ＋ 膝の指令を 10 ms 遅らせる ＋ 股ロールの先回り 2 deg（純フィードフォワード）。
+# MuJoCo で 10 mm/歩のとき進んだ距離が計画の 102 %、ZMP の左右の行き来が 1 歩に 1 回になった条件
+# （2026-12-27）。★先に P を 128 にしておく（下の「全関節 P 128 で歩かせる」）。
+# teleop_overrides の step_10mm.yaml はスティックを倒し切ったときの歩幅を 10 mm/歩にする
+ros2 launch roboone_bringup roboone.launch.py \
+  motion_overrides:=~/ros2_ws/src/roboone_motion/config/overrides/pure_ff_kp128.yaml \
+  teleop_overrides:=~/ros2_ws/src/roboone_teleop/config/overrides/step_10mm.yaml
+# 効いたかは起動ログの「指令の遅らせ: 膝 10ms (2 周期)」と「股ロールの先回り 荷重の割合 × 2.0deg」で見る
+
 # ★記録は既定で ON（~/roboone_logs/rosbag2_<日時>/ に溜まる）。切りたいときだけ
 ros2 launch roboone_bringup roboone.launch.py record:=false
 
@@ -501,6 +510,60 @@ bag は取っていない。** 実機では `sink 8.0 / rate 10` の動歩行で
 ★**`ds_time` を 0 に戻す実験をするときは `rate` を下げ直すこと。** ZMP が歩の境界で反対の足へ
 飛ぶので、そのまま出すと 1 周期で `2·sink` = 16mm の段差になる（`rate` が付いた元の理由）。
 静歩行は重心移動 4.4s の間に連続に動くので、`rate` はどちらでも効かない（`sink 8` でも 1.8mm/s）。
+
+## 全関節 P 128 で歩かせる（股ロールの先回り・関節ごとの指令の遅らせ。2026-12-27）
+
+MuJoCo で脚の全関節を P 128 にすると、加工なしでは 10 mm/歩で進んだ距離が計画の 147 %、
+ZMP が足裏の縁の 5 mm 以内にいた時間が 53.5 %、1 歩のあいだに ZMP が左右の足を 3 回
+行き来した。原因は 2 つ:
+
+| 原因 | 起きること | 返し方 |
+|---|---|---|
+| 関節ごとに指令からの遅れが違う（膝 40〜45 ms、股ピッチ 45 ms、足首ピッチ 50 ms…） | 足先の軌道の形が崩れ、遊脚が計画より前へ出る | 膝の指令を 10 ms 遅らせる（`cmd_delay.knee`） |
+| 支持脚の股ロールが荷重でたわむ | 遊脚側の骨盤が下がって遊脚が早く着地し、荷重が跳ね返る | 荷重の割合 × 2 deg だけ股ロールを外へ開く（`load_ff.hip_roll`） |
+
+両方入れると 102 %、縁の 5 mm 以内 0 %、行き来 1 回（20 mm/歩・35 mm/歩でも 104 %）。
+シミュレーションで 1.5 deg だと行き来は 3 回のまま、2.5〜3 deg で 107〜111 %。膝の遅らせは
+5 ms で 118 %、15 ms で 87 %。中身は `load_ff.hpp` の `HipRollFf` と `command_delay.hpp`、
+設定は `motion_node.yaml` の `load_ff.hip_roll` と `cmd_delay`（**既定は全部 0 で今までと同じ動き**）。
+
+```bash
+# 実装の検算（実機なし。[13] [14] が全部 ok になること）
+ros2 run roboone_motion motion_selftest
+
+# ★P を 128 にする（EEPROM。電源を切っても残る。サーボの電源が要る。motion を止めてから）
+#   膝 ID4 は 2026-08-28 から 128。残りの脚の 5 軸を左右とも
+ros2 run feetech_servo feetech_gains --ids 1,2,3,4,5,6                    # 今の値を読む
+ros2 run feetech_servo feetech_gains --ids 1,2,3,5,6 --set-p 128          # 書く内容を見るだけ
+ros2 run feetech_servo feetech_gains --ids 1,2,3,5,6 --set-p 128 --write
+ros2 run feetech_servo feetech_gains --ids 1,2,3,5,6 --set-p 32 --write   # 戻す（出荷時の 32）
+
+# 起動時の一行で今の値を見る（バスを開かない）
+ros2 run roboone_motion motion_node --ros-args -p dry_run:=true -p allow_torque:=false \
+  --params-file ~/ros2_ws/src/roboone_motion/config/overrides/pure_ff_kp128.yaml \
+  2>&1 | grep -E "指令の遅らせ|荷重の前送り"
+
+# 歩きながら入れる・外す（★トルクが入っている機体では脚が動く。支えてから）
+ros2 param set /motion cmd_delay.knee 0.0       # [ms] 膝の遅らせを外す（周期に丸める。200 Hz で 5 ms 刻み）
+ros2 param set /motion cmd_delay.knee 10.0
+ros2 param set /motion load_ff.hip_roll 0.0     # [deg] 股ロールの先回りを外す（hip_roll_rate で抜ける）
+ros2 param set /motion load_ff.hip_roll 2.0
+
+# 足した量を見る（/motion/stab の hip_roll_R / hip_roll_L [rad]。右は −、左は + が外）
+ros2 topic echo --once --full-length /motion/stab | python3 -c "
+import sys,yaml,math
+d=next(yaml.safe_load_all(sys.stdin))
+z=dict(zip(d['layout']['dim'][0]['label'].split(','), d['data']))
+print('hip_roll_R %+.2f deg  hip_roll_L %+.2f deg  load_R %.2f  load_L %.2f' % (
+  math.degrees(z['hip_roll_R']), math.degrees(z['hip_roll_L']), z['load_R'], z['load_L']))
+"
+```
+
+★`cmd_delay` を入れると `/motion/joint_commands` と `/motion/servo_states` の目標は
+**遅らせた後の、実際にサーボへ送った値**になる。沈み込みを指令と実測の差で見るときはそのままでよい。
+
+★股ロールの先回りは HOLD の立位でも入る（HOLD でも歩行計画が回り、両足接地で割合 0.5 ずつ
+＝各脚 1 deg 外へ開く）。技に入ると `hip_roll_rate` で 0 へ戻る。
 
 ## 胴体の前傾（body_pitch）
 

@@ -54,6 +54,7 @@
 #define ROBOONE_MOTION__LOAD_FF_HPP_
 
 #include <algorithm>
+#include <cmath>
 
 #include "roboone_motion/body_pose.hpp"
 #include "roboone_motion/side.hpp"
@@ -81,6 +82,12 @@ struct LoadFfParams
   //! **どちらも体を支持脚の外側へ押す**。sink 8 / ds_time 0.2 / t_step 0.45 で rate 10 だと
   //! 1 歩 (0.65s) で 6.5mm しか動けず、定常で 0<->6.5mm の三角波になり離地で 4.5mm 残る。
   double rate = 10.0;
+  //! [deg] 支持脚の股ロールの先回り（下の HipRollFf）。その脚が受け持つ荷重の割合 ×
+  //! この角度だけ、股ロールを脚を外へ開く向きに足す。**0 = なし（既定）。**
+  double hip_roll = 0.0;
+  //! [deg/s] 先回りの変化の速さの上限。**ds_time > 0 なら hip_roll_rate >= hip_roll / ds_time
+  //! にすること**（sink と rate の関係と同じ。追い切れないと先回りが遅れる）
+  double hip_roll_rate = 50.0;
 
   bool active() const {return sink != 0.0;}
 };
@@ -170,6 +177,63 @@ public:
 
 private:
   double off_[kNumSide]{0.0, 0.0};
+};
+
+/// 支持脚の股ロールの先回り — 荷重で股ロールがたわむ分を、先に脚を外へ開いて返す。
+///
+/// サーボの位置制御は P だけなので、荷重を受けた軸は「荷重トルク ÷ P」だけ指令から
+/// 遅れて止まる（feetech_gains.cpp の注記）。片足支持では支持脚の股ロールに体重が
+/// まるごと掛かり、骨盤の遊脚側が下がる向きに倒れる。下がった分、遊脚は指令より早く
+/// 床に当たり、ZMP は支持足の外側の縁へ寄る。
+///
+/// そこで LoadFf と同じ荷重の割合を使い、各脚の股ロールを「割合 × hip_roll」だけ、
+/// 脚を外へ開く向き（支持足を固定して見ると、骨盤の遊脚側を持ち上げる向き）に足す。
+/// 片足支持では支持脚に全量、遊脚には 0。両足で立っている間は半分ずつ入る。
+///
+/// MuJoCo のシミュレーション（2026-12-27、純フィードフォワード・歩幅 10 mm/歩）では、
+/// 全関節 P 128 で 2 deg、膝 P 128・ほか 32 で 5 deg のとき、1 歩のあいだに ZMP が
+/// 左右の足を行き来する回数が 3 回から 1 回になった。足し方を割合ではなく片足支持の
+/// 位相の山形にすると、着地のころに 0 へ戻るので 3 回のままだった。
+///
+/// 足すのは IK の後の関節角（PoseCodec の PoseCorrection::hip_roll）。足先目標に
+/// 混ぜないのは、股ロールの軸が股ピッチで傾いていて、足先の空間で同じ回転を作るには
+/// 関節角が要るため。
+///
+/// **歩行計画を回していない周期（walk = null）は 0 へ戻していく。** 技に入るときや
+/// 脱力するときも、hip_roll_rate で抜けるので跳ねない。
+class HipRollFf
+{
+public:
+  void reset()
+  {
+    for (int s = 0; s < kNumSide; ++s) {open_[s] = 0.0;}
+  }
+
+  void update(const rwc::WalkOutputs * walk, const LoadFfParams & p, double dt)
+  {
+    constexpr double kDegToRad = M_PI / 180.0;
+    double share[kNumSide]{0.0, 0.0};
+    if (walk) {loadShare(*walk, share);}
+    const double step = std::max(0.0, p.hip_roll_rate) * kDegToRad * std::max(0.0, dt);
+    for (int s = 0; s < kNumSide; ++s) {
+      const double tgt = share[s] * p.hip_roll * kDegToRad;
+      const double d = tgt - open_[s];
+      open_[s] += std::min(std::max(d, -step), step);
+    }
+  }
+
+  /// [rad] 股ロールの関節角 θ2 に足す量。θ2 は Σ_B の +x まわりなので、
+  /// **左脚は +、右脚は − が脚を外へ開く向き**（向きは motion_selftest の [13]）。
+  double jointOffset(int side) const
+  {
+    return (side == kLeft) ? open_[side] : -open_[side];
+  }
+
+  /// [rad] 外へ開いている量（+ が外。記録用）。
+  double open(int side) const {return open_[side];}
+
+private:
+  double open_[kNumSide]{0.0, 0.0};
 };
 
 }  // namespace roboone_motion

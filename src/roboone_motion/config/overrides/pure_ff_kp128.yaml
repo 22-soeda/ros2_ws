@@ -1,0 +1,50 @@
+# 脚の全関節を P 128 にして、純フィードフォワードで歩かせる差分。
+# motion_node.yaml の上に重ねる (後のファイルが勝つ)。上書きは 1 ファイルしか渡せないので、
+# pure_ff.yaml の中身もここに入れてある。
+#
+# MuJoCo のシミュレーション (atomo、2026-12-27) で、歩幅 10 mm/歩のときに
+#   * 進んだ距離が計画の 102 % (加工なしは 147 %)
+#   * ZMP が 1 歩のあいだに左右の足を行き来する回数が 1 回 (加工なしは 3 回)
+#   * ZMP が足裏の縁の 5 mm 以内に入った時間 0 % (加工なしは 53.5 %)
+# になった条件。20 mm/歩・35 mm/歩でも 104 %。
+#
+# ---------------------------------------------------------------------------
+# 前提: サーボの P を 128 にしておく (P は EEPROM の値で、launch では変わらない)
+# ---------------------------------------------------------------------------
+# 膝 (ID4) は 2026-08-28 から 128。残りの脚の 5 軸 (ID1 股ピッチ / ID2 股ロール /
+# ID3 股ヨー / ID5・ID6 足首) を左右とも 128 にする。motion ノードを止めてから:
+#
+#   ros2 run feetech_servo feetech_gains --ids 1,2,3,4,5,6                 # 今の値を読む
+#   ros2 run feetech_servo feetech_gains --ids 1,2,3,5,6 --set-p 128       # 書く内容を見るだけ
+#   ros2 run feetech_servo feetech_gains --ids 1,2,3,5,6 --set-p 128 --write
+#
+# 戻すとき (出荷時の 32 へ):
+#
+#   ros2 run feetech_servo feetech_gains --ids 1,2,3,5,6 --set-p 32 --write
+#
+# ★EEPROM なので電源を切っても残る。技 (motions.yaml の起き上がりなど) も P 128 で
+#   動くことになる。
+#
+# ---------------------------------------------------------------------------
+# 起動
+# ---------------------------------------------------------------------------
+#   ros2 launch roboone_bringup roboone.launch.py \
+#       motion_overrides:=$HOME/ros2_ws/src/roboone_motion/config/overrides/pure_ff_kp128.yaml \
+#       teleop_overrides:=$HOME/ros2_ws/src/roboone_teleop/config/overrides/step_10mm.yaml
+#
+# step_10mm.yaml はスティックを倒し切ったときの歩幅を 10 mm/歩にする (シミュレーションと同じ)。
+# 歩きながら値を変えて比べられる:
+#
+#   ros2 param set /motion cmd_delay.knee 0.0        # 膝の遅らせを外す
+#   ros2 param set /motion load_ff.hip_roll 0.0      # 股ロールの先回りを外す
+#
+# 見るものは /motion/stab の hip_roll_R / hip_roll_L (足した量 [rad]) と load_R / load_L。
+/**:
+  ros__parameters:
+    stab:
+      enable: false         # IMU の安定化を切る (pure_ff.yaml と同じ)
+    load_ff:
+      sink: 0.0             # 脚の伸ばしの前送りを切る (pure_ff.yaml と同じ)
+      hip_roll: 2.0         # [deg] 支持脚の股ロールの先回り。荷重の割合 × 2 deg だけ脚を外へ開く
+    cmd_delay:
+      knee: 10.0            # [ms] 膝の指令を 10 ms (200 Hz で 2 周期) 遅らせる

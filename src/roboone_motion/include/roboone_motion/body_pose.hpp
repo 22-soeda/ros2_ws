@@ -242,11 +242,12 @@ struct LegSolve
 inline LegSolve servoFromFootPose(
   const rk::LegServoParams & prm, const FootPose & foot,
   double servo[rk::kNumJoints], double theta[rk::kNumJoints],
-  const double * ankle_offset = nullptr)
+  const double * ankle_offset = nullptr, double hip_roll_offset = 0.0)
 {
   LegSolve out;
   out.ik_status = rk::ik(prm.leg, foot.p, matFromRpy(foot.rpy), theta, /*clamp=*/false);
   if (out.ik_status != rk::IkStatus::Ok) {return out;}
+  theta[rk::HIP_ROLL] += hip_roll_offset;
   if (ankle_offset) {
     theta[rk::ANKLE_PITCH] += ankle_offset[0];
     theta[rk::ANKLE_ROLL] += ankle_offset[1];
